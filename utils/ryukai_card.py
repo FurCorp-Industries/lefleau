@@ -91,6 +91,7 @@ def generate_ryukai_card_sync(avatar_bytes: bytes, display_name: str, profile: d
     _label(draw, 320, 252, "Rank", profile["rank_name"], 190)
     _label(draw, 561, 252, "Platform", profile["platform"], 235)
     _label(draw, 843, 252, "Region", profile["region"], 175)
+    _label(draw, 79, 330, "DraftBot", f"Niveau {profile.get('level', 0)} · {profile.get('xp', 0)} XP", 700)
 
     # Portrait avec double anneau magenta/orange.
     avatar_size = 154

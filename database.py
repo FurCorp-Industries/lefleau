@@ -504,6 +504,17 @@ CREATE TABLE IF NOT EXISTS ryukai_stats (
 );
 """
 
+CREATE_RYUKAI_XP_TABLE = """
+CREATE TABLE IF NOT EXISTS ryukai_xp (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    xp INTEGER NOT NULL DEFAULT 0 CHECK(xp >= 0),
+    level INTEGER NOT NULL DEFAULT 0 CHECK(level >= 0),
+    imported_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+"""
+
 CREATE_RYUKAI_WAR_RESULTS_TABLE = """
 CREATE TABLE IF NOT EXISTS ryukai_war_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -570,6 +581,7 @@ async def init_db():
         await db.execute(CREATE_REACTION_ROLE_MAPPINGS_TABLE)
         await db.execute(CREATE_RYUKAI_PROFILES_TABLE)
         await db.execute(CREATE_RYUKAI_STATS_TABLE)
+        await db.execute(CREATE_RYUKAI_XP_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_RESULTS_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_PARTICIPANTS_TABLE)
         await db.execute(CREATE_CUSTOM_SHOP_ITEMS_TABLE)
@@ -2871,13 +2883,30 @@ async def get_ryukai_profile(user_id: int, guild_id: int) -> dict:
         row = await (await conn.execute(
             "SELECT p.team, p.rank_name, p.platform, p.region, "
             "s.war_wins, s.war_losses, s.pub_war_wins, s.pub_war_losses, "
-            "s.duel_wins, s.duel_losses "
+            "s.duel_wins, s.duel_losses, COALESCE(x.xp, 0) AS xp, COALESCE(x.level, 0) AS level "
             "FROM ryukai_profiles p JOIN ryukai_stats s "
             "ON p.guild_id = s.guild_id AND p.user_id = s.user_id "
+            "LEFT JOIN ryukai_xp x ON p.guild_id = x.guild_id AND p.user_id = x.user_id "
             "WHERE p.guild_id = ? AND p.user_id = ?",
             (guild_id, user_id),
         )).fetchone()
         return dict(row)
+
+
+async def import_ryukai_xp(guild_id: int, records: list[tuple[int, int, int]]) -> int:
+    """Enregistre atomiquement les XP/niveaux validés d'un import staff."""
+    if not records:
+        return 0
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        now = _now_iso()
+        await conn.executemany(
+            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, imported_at=excluded.imported_at",
+            [(guild_id, user_id, xp, level, now) for user_id, xp, level in records],
+        )
+        await conn.commit()
+        return len(records)
 
 
 async def set_ryukai_profile(
