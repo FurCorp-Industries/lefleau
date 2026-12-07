@@ -50,3 +50,10 @@ class RyukaiDatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await db.record_ryukai_result(20, "war", [10], [10], 99)
 
+    async def test_imported_xp_is_scoped_to_the_guild_and_visible_on_profile(self):
+        await db.import_ryukai_xp(20, [(10, 4_200, 8)])
+        profile = await db.get_ryukai_profile(10, 20)
+        other_guild = await db.get_ryukai_profile(10, 21)
+        self.assertEqual((profile["xp"], profile["level"]), (4_200, 8))
+        self.assertEqual((other_guild["xp"], other_guild["level"]), (0, 0))
+
