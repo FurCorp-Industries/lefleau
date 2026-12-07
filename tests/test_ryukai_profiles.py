@@ -59,3 +59,16 @@ class RyukaiDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await db.remove_ryukai_access_role(20, 500))
         self.assertEqual(await db.list_ryukai_access_roles(20), [501])
 
+    async def test_imported_xp_is_scoped_to_the_guild_and_visible_on_profile(self):
+        await db.import_ryukai_xp(20, [(10, 4_200, 8)])
+        profile = await db.get_ryukai_profile(10, 20)
+        other_guild = await db.get_ryukai_profile(10, 21)
+        self.assertEqual((profile["xp"], profile["level"]), (4_200, 8))
+        self.assertEqual((other_guild["xp"], other_guild["level"]), (0, 0))
+
+    async def test_message_xp_respects_cooldown_and_reports_level_up(self):
+        gained = await db.grant_message_xp(20, 10, 100, 60)
+        self.assertTrue(gained["leveled_up"])
+        self.assertEqual((gained["xp"], gained["level"]), (100, 1))
+        self.assertIsNone(await db.grant_message_xp(20, 10, 10, 60))
+

@@ -10,6 +10,26 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.3",
+        "date": "7 décembre 2026",
+        "changes": [
+            "🐉 Retour de la carte dragon RYUKAI de la version 3.2.1, enrichie avec le niveau et les XP",
+            "📈 Nouveau groupe autonome `/levels` : profil, classement, statut, configuration et import DraftBot",
+            "💬 Gains d'XP par message avec cooldown et annonces de passage de niveau dans un salon configuré",
+            "🔐 Les niveaux sont accessibles hors `/wars` ; les permissions et commandes de war restent inchangées",
+        ],
+    },
+    {
+        "version": "3.0.4",
+        "date": "7 décembre 2026",
+        "changes": [
+            "🗑️ Logs de suppression enrichis : auteur, salon, contenu, pièces jointes, date, ID et modérateur quand les audit logs le confirment",
+            "📦 Les suppressions sans cache et les suppressions en masse sont maintenant journalisées",
+            "📈 `/wars import-xp` importe une page publique DraftBot ou des exports CSV/JSON avec prévisualisation, validation et mapping d'identifiants",
+            "🪪 Les XP et niveaux importés sont affichés sur la carte `/wars profile`",
+        ],
+    },
+    {
         "version": "3.0.3",
         "date": "15 novembre 2026",
         "changes": [

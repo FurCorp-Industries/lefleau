@@ -504,6 +504,28 @@ CREATE TABLE IF NOT EXISTS ryukai_stats (
 );
 """
 
+CREATE_RYUKAI_XP_TABLE = """
+CREATE TABLE IF NOT EXISTS ryukai_xp (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    xp INTEGER NOT NULL DEFAULT 0 CHECK(xp >= 0),
+    level INTEGER NOT NULL DEFAULT 0 CHECK(level >= 0),
+    imported_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+"""
+
+CREATE_LEVELING_SETTINGS_TABLE = """
+CREATE TABLE IF NOT EXISTS leveling_settings (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    announce_enabled INTEGER NOT NULL DEFAULT 0,
+    announce_channel_id INTEGER DEFAULT NULL,
+    xp_per_message INTEGER NOT NULL DEFAULT 10 CHECK(xp_per_message BETWEEN 1 AND 100),
+    cooldown_seconds INTEGER NOT NULL DEFAULT 60 CHECK(cooldown_seconds BETWEEN 10 AND 3600)
+);
+"""
+
 CREATE_RYUKAI_WAR_RESULTS_TABLE = """
 CREATE TABLE IF NOT EXISTS ryukai_war_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -580,6 +602,8 @@ async def init_db():
         await db.execute(CREATE_REACTION_ROLE_MAPPINGS_TABLE)
         await db.execute(CREATE_RYUKAI_PROFILES_TABLE)
         await db.execute(CREATE_RYUKAI_STATS_TABLE)
+        await db.execute(CREATE_RYUKAI_XP_TABLE)
+        await db.execute(CREATE_LEVELING_SETTINGS_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_RESULTS_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_PARTICIPANTS_TABLE)
         await db.execute(CREATE_RYUKAI_ACCESS_ROLES_TABLE)
@@ -670,6 +694,8 @@ async def init_db():
             await db.execute("ALTER TABLE users ADD COLUMN last_quest TEXT DEFAULT NULL")
         if not await _column_exists(db, "inventory", "level"):
             await db.execute("ALTER TABLE inventory ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
+        if not await _column_exists(db, "ryukai_xp", "last_xp_at"):
+            await db.execute("ALTER TABLE ryukai_xp ADD COLUMN last_xp_at TEXT DEFAULT NULL")
 
         if not await _column_exists(db, "users", "multi_fruit_unlocked"):
             await db.execute("ALTER TABLE users ADD COLUMN multi_fruit_unlocked INTEGER NOT NULL DEFAULT 0")
@@ -2882,13 +2908,137 @@ async def get_ryukai_profile(user_id: int, guild_id: int) -> dict:
         row = await (await conn.execute(
             "SELECT p.team, p.rank_name, p.platform, p.region, "
             "s.war_wins, s.war_losses, s.pub_war_wins, s.pub_war_losses, "
-            "s.duel_wins, s.duel_losses "
+            "s.duel_wins, s.duel_losses, COALESCE(x.xp, 0) AS xp, COALESCE(x.level, 0) AS level "
             "FROM ryukai_profiles p JOIN ryukai_stats s "
             "ON p.guild_id = s.guild_id AND p.user_id = s.user_id "
+            "LEFT JOIN ryukai_xp x ON p.guild_id = x.guild_id AND p.user_id = x.user_id "
             "WHERE p.guild_id = ? AND p.user_id = ?",
             (guild_id, user_id),
         )).fetchone()
         return dict(row)
+
+
+async def import_ryukai_xp(guild_id: int, records: list[tuple[int, int, int]]) -> int:
+    """Enregistre atomiquement les XP/niveaux validés d'un import staff."""
+    if not records:
+        return 0
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        now = _now_iso()
+        await conn.executemany(
+            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, imported_at=excluded.imported_at",
+            [(guild_id, user_id, xp, level, now) for user_id, xp, level in records],
+        )
+        await conn.commit()
+        return len(records)
+
+
+async def get_leveling_settings(guild_id: int) -> dict:
+    """Retourne les réglages XP d'un serveur et crée les valeurs sûres par défaut."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("INSERT OR IGNORE INTO leveling_settings (guild_id) VALUES (?)", (guild_id,))
+        await conn.commit()
+        row = await (await conn.execute(
+            "SELECT enabled, announce_enabled, announce_channel_id, xp_per_message, cooldown_seconds "
+            "FROM leveling_settings WHERE guild_id = ?",
+            (guild_id,),
+        )).fetchone()
+        return dict(row)
+
+
+_UNSET = object()
+
+
+async def set_leveling_settings(
+    guild_id: int,
+    *,
+    enabled: bool | None = None,
+    announce_enabled: bool | None = None,
+    announce_channel_id: int | None | object = _UNSET,
+    xp_per_message: int | None = None,
+    cooldown_seconds: int | None = None,
+) -> dict:
+    """Met à jour seulement les réglages explicitement fournis.
+
+    ``announce_channel_id`` accepte ``None`` pour retirer le salon. Les autres
+    valeurs sont bornées avant l'écriture afin de protéger le bot d'une
+    configuration trop agressive.
+    """
+    current = await get_leveling_settings(guild_id)
+    values = {
+        "enabled": int(bool(enabled)) if enabled is not None else current["enabled"],
+        "announce_enabled": int(bool(announce_enabled)) if announce_enabled is not None else current["announce_enabled"],
+        "announce_channel_id": announce_channel_id if announce_channel_id is not _UNSET else current["announce_channel_id"],
+        "xp_per_message": max(1, min(100, xp_per_message)) if xp_per_message is not None else current["xp_per_message"],
+        "cooldown_seconds": max(10, min(3600, cooldown_seconds)) if cooldown_seconds is not None else current["cooldown_seconds"],
+    }
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute(
+            "UPDATE leveling_settings SET enabled=?, announce_enabled=?, announce_channel_id=?, "
+            "xp_per_message=?, cooldown_seconds=? WHERE guild_id=?",
+            (
+                values["enabled"], values["announce_enabled"], values["announce_channel_id"],
+                values["xp_per_message"], values["cooldown_seconds"], guild_id,
+            ),
+        )
+        await conn.commit()
+    return await get_leveling_settings(guild_id)
+
+
+def _level_from_xp(xp: int) -> int:
+    """Progression lisible : un niveau tous les 100 XP."""
+    return max(0, xp // 100)
+
+
+async def grant_message_xp(guild_id: int, user_id: int, xp_award: int, cooldown_seconds: int) -> dict | None:
+    """Crédite des XP de message dans une transaction et signale un passage de niveau.
+
+    Le retour est ``None`` lorsqu'un message arrive pendant le cooldown.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("BEGIN IMMEDIATE")
+        row = await (await conn.execute(
+            "SELECT xp, level, last_xp_at FROM ryukai_xp WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        )).fetchone()
+        if row and row["last_xp_at"]:
+            try:
+                previous = datetime.fromisoformat(row["last_xp_at"])
+                if (now - previous).total_seconds() < cooldown_seconds:
+                    await conn.rollback()
+                    return None
+            except ValueError:
+                pass
+
+        old_xp = int(row["xp"]) if row else 0
+        old_level = int(row["level"]) if row else 0
+        new_xp = old_xp + max(1, xp_award)
+        new_level = max(old_level, _level_from_xp(new_xp))
+        await conn.execute(
+            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at, last_xp_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, last_xp_at=excluded.last_xp_at",
+            (guild_id, user_id, new_xp, new_level, now_iso, now_iso),
+        )
+        await conn.commit()
+        return {"xp": new_xp, "level": new_level, "leveled_up": new_level > old_level}
+
+
+async def get_leveling_leaderboard(guild_id: int, limit: int = 10) -> list[dict]:
+    """Liste les profils XP les plus avancés d'un serveur."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        rows = await (await conn.execute(
+            "SELECT user_id, xp, level FROM ryukai_xp WHERE guild_id = ? "
+            "ORDER BY level DESC, xp DESC, user_id ASC LIMIT ?",
+            (guild_id, max(1, min(50, limit))),
+        )).fetchall()
+        return [dict(row) for row in rows]
 
 
 async def set_ryukai_profile(

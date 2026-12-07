@@ -12,6 +12,8 @@ Discord Developer Portal (comme "SERVER MEMBERS INTENT") pour pouvoir
 logger le contenu des messages supprimés/modifiés.
 """
 
+from datetime import datetime, timedelta
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -39,6 +41,67 @@ class Logs(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._logged_deletions: dict[int, datetime] = {}
+
+    def _seen_deletion(self, message_id: int) -> bool:
+        """Évite le doublon entre les événements cache et raw de Discord."""
+        now = discord.utils.utcnow()
+        self._logged_deletions = {
+            key: timestamp for key, timestamp in self._logged_deletions.items()
+            if now - timestamp < timedelta(minutes=5)
+        }
+        if message_id in self._logged_deletions:
+            return True
+        self._logged_deletions[message_id] = now
+        return False
+
+    async def _deletion_actor(
+        self, guild: discord.Guild, channel_id: int, author_id: int | None, bulk_count: int | None = None
+    ) -> str:
+        """Retourne l'auteur uniquement quand l'audit log correspond sans ambiguïté."""
+        action = discord.AuditLogAction.message_bulk_delete if bulk_count else discord.AuditLogAction.message_delete
+        now = discord.utils.utcnow()
+        try:
+            async for entry in guild.audit_logs(limit=8, action=action):
+                if now - entry.created_at > timedelta(seconds=20):
+                    continue
+                extra_channel = getattr(entry.extra, "channel", None)
+                if getattr(extra_channel, "id", None) != channel_id:
+                    continue
+                if author_id is not None and getattr(entry.target, "id", None) != author_id:
+                    continue
+                if bulk_count is not None and getattr(entry.extra, "count", None) != bulk_count:
+                    continue
+                return entry.user.mention if entry.user else "Inconnu"
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return "Inconnu"
+
+    @staticmethod
+    def _message_content(message: discord.Message | None) -> str:
+        if message is None:
+            return "*(indisponible : message absent du cache)*"
+        return (message.content or "*(pas de texte — embed ou pièce jointe seule)*")[:1024]
+
+    async def _log_deleted_message(
+        self, guild: discord.Guild, channel: discord.abc.GuildChannel | None, message_id: int,
+        message: discord.Message | None = None,
+    ):
+        if self._seen_deletion(message_id):
+            return
+        author = message.author if message else None
+        actor = await self._deletion_actor(guild, channel.id if channel else 0, author.id if author else None)
+        embed = discord.Embed(title="🗑️ Message supprimé", description="Message Delete", color=config.COLOR_ERROR)
+        embed.add_field(name="Auteur du message", value=author.mention if author else "Inconnu", inline=True)
+        embed.add_field(name="Salon", value=channel.mention if channel else "Inconnu", inline=True)
+        embed.add_field(name="Contenu", value=self._message_content(message), inline=False)
+        if message and message.attachments:
+            links = "\n".join(f"[{attachment.filename}]({attachment.url})" for attachment in message.attachments)
+            embed.add_field(name="Pièces jointes", value=links[:1024], inline=False)
+        embed.add_field(name="Auteur de la suppression", value=actor, inline=False)
+        embed.add_field(name="Date", value=discord.utils.utcnow().strftime("%d/%m/%Y %H:%M UTC"), inline=True)
+        embed.add_field(name="ID du message", value=f"`{message_id}`", inline=True)
+        await self._send_log(guild.id, "messages", embed)
 
     async def _send_log(self, guild_id: int, category: str, embed: discord.Embed):
         """Envoie un embed dans le salon configuré pour cette catégorie, si activé."""
@@ -130,21 +193,18 @@ class Logs(commands.Cog):
     async def on_message_delete(self, message: discord.Message):
         if message.guild is None or message.author.bot:
             return
-        embed = discord.Embed(
-            title="🗑️ Message supprimé",
-            description=message.content[:2000] if message.content else "*(pas de texte — embed ou pièce jointe seule)*",
-            color=config.COLOR_ERROR,
-        )
-        embed.add_field(name="Auteur", value=message.author.mention, inline=True)
-        embed.add_field(name="Salon", value=message.channel.mention, inline=True)
-        if message.attachments:
-            embed.add_field(
-                name="Pièces jointes",
-                value="\n".join(a.url for a in message.attachments)[:1024],
-                inline=False,
-            )
-        embed.set_footer(text=f"ID utilisateur : {message.author.id}")
-        await self._send_log(message.guild.id, "messages", embed)
+        await self._log_deleted_message(message.guild, message.channel, message.id, message)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        """Journalise aussi les suppressions dont Discord n'a plus le message en cache."""
+        guild = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
+        if guild is None:
+            return
+        message = payload.cached_message
+        if message and message.author.bot:
+            return
+        await self._log_deleted_message(guild, guild.get_channel(payload.channel_id), payload.message_id, message)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
@@ -168,6 +228,27 @@ class Logs(commands.Cog):
             color=config.COLOR_ERROR,
         )
         await self._send_log(messages[0].guild.id, "messages", embed)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        """Conserve un log quand une suppression de masse ne touche aucun cache local."""
+        guild = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
+        if guild is None:
+            return
+        channel = guild.get_channel(payload.channel_id)
+        message_ids = payload.message_ids
+        # L'événement classique a déjà construit le résumé quand tous les
+        # messages étaient présents en cache. Le raw est alors un doublon.
+        if payload.cached_messages and len(payload.cached_messages) == len(message_ids):
+            return
+        actor = await self._deletion_actor(guild, payload.channel_id, None, len(message_ids))
+        embed = discord.Embed(title="🗑️ Suppression en masse", description="Message Bulk Delete", color=config.COLOR_ERROR)
+        embed.add_field(name="Salon", value=channel.mention if channel else "Inconnu", inline=True)
+        embed.add_field(name="Messages supprimés", value=str(len(message_ids)), inline=True)
+        embed.add_field(name="Auteur de la suppression", value=actor, inline=False)
+        embed.add_field(name="Date", value=discord.utils.utcnow().strftime("%d/%m/%Y %H:%M UTC"), inline=True)
+        embed.add_field(name="IDs des messages", value=", ".join(f"`{message_id}`" for message_id in list(message_ids)[:20]), inline=False)
+        await self._send_log(guild.id, "messages", embed)
 
     # ------------------------------------------------------------------
     # Catégorie : membres

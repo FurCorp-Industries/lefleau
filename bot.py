@@ -47,6 +47,7 @@ INITIAL_EXTENSIONS = [
     "cogs.custom_messages",
     "cogs.reaction_roles",
     "cogs.war_profiles",
+    "cogs.levels",
 ]
 
 # --- Intents : on active les intents nécessaires ---

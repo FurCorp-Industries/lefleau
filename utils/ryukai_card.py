@@ -111,8 +111,10 @@ def generate_ryukai_card_sync(avatar_bytes: bytes, display_name: str, profile: d
     draw.text((269, 244), "MEMBRE CERTIFIÉ RYUKAI", font=_font(_FONT_CANDIDATES, 16), fill=(174, 54, 66))
     _label(draw, 268, 292, "Team", profile["team"], 135)
     _label(draw, 445, 292, "Rank", profile["rank_name"], 140)
+    _label(draw, 620, 292, "Niveau", str(profile.get("level", 0)), 95)
     _label(draw, 78, 383, "Platform", profile["platform"], 226)
     _label(draw, 370, 383, "Region", profile["region"], 170)
+    _label(draw, 620, 383, "XP", str(profile.get("xp", 0)), 95)
 
     draw.text((750, 439), "THE SILVER COIL", font=_font(_BOLD_FONT_CANDIDATES, 19), fill=(211, 214, 219))
     draw.text((752, 466), "RYUKAI WAR INTELLIGENCE", font=_font(_FONT_CANDIDATES, 14), fill=(165, 56, 67))
