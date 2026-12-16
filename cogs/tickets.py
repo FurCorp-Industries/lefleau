@@ -102,6 +102,14 @@ def _configured_ticket_roles(guild: discord.Guild, category: dict) -> list[disco
     return roles
 
 
+async def _can_claim_ticket(member: discord.Member) -> bool:
+    """Autorise les modérateurs actuels et les rôles explicitement configurés."""
+    if member.guild_permissions.manage_channels:
+        return True
+    allowed_role_ids = await db.list_ticket_claim_roles(member.guild.id)
+    return any(role.id in allowed_role_ids for role in member.roles)
+
+
 async def ticket_category_autocomplete(interaction: discord.Interaction, current: str):
     """Autocomplétion listant les catégories de ticket déjà configurées sur ce serveur."""
     categories = await db.get_ticket_categories(interaction.guild_id)
@@ -344,9 +352,9 @@ class Tickets(commands.Cog):
 
     async def handle_ticket_claim(self, interaction: discord.Interaction):
         """Logique commune au bouton persistant et à /ticket-claim."""
-        if not interaction.user.guild_permissions.manage_channels:
+        if not await _can_claim_ticket(interaction.user):
             await interaction.response.send_message(
-                "Seul un membre du staff pouvant gérer les salons peut prendre en charge ce ticket.",
+                "Seul un membre du staff pouvant gérer les salons, ou ayant un rôle autorisé, peut prendre en charge ce ticket.",
                 ephemeral=True,
             )
             return
@@ -378,10 +386,48 @@ class Tickets(commands.Cog):
         await self._refresh_tracking_claim(interaction.channel)
 
     @tickets.command(name="claim", description="[Staff] Prend en charge le ticket actuel.")
-    @app_commands.checks.has_permissions(manage_channels=True)
-    @app_commands.default_permissions(manage_channels=True)
     async def ticket_claim(self, interaction: discord.Interaction):
         await self.handle_ticket_claim(interaction)
+
+    @tickets.command(name="claim-role-add", description="[Admin] Autorise un rôle à prendre les tickets en charge.")
+    @app_commands.describe(role="Rôle qui pourra utiliser « Prendre en charge »")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    async def ticket_claim_role_add(self, interaction: discord.Interaction, role: discord.Role):
+        if role.is_default() or role.managed:
+            await interaction.response.send_message("Choisis un rôle de serveur utilisable.", ephemeral=True)
+            return
+        added = await db.add_ticket_claim_role(interaction.guild_id, role.id)
+        message = (
+            f"✅ {role.mention} peut désormais utiliser le bouton **Prendre en charge**."
+            if added else f"{role.mention} est déjà autorisé."
+        )
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @tickets.command(name="claim-role-remove", description="[Admin] Retire l'accès au bouton de prise en charge.")
+    @app_commands.describe(role="Rôle à retirer")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    async def ticket_claim_role_remove(self, interaction: discord.Interaction, role: discord.Role):
+        removed = await db.remove_ticket_claim_role(interaction.guild_id, role.id)
+        message = (
+            f"✅ {role.mention} ne peut plus utiliser le bouton **Prendre en charge**."
+            if removed else f"{role.mention} n'était pas autorisé."
+        )
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @tickets.command(name="claim-role-list", description="[Admin] Liste les rôles autorisés à prendre les tickets.")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    async def ticket_claim_role_list(self, interaction: discord.Interaction):
+        role_ids = await db.list_ticket_claim_roles(interaction.guild_id)
+        roles = [interaction.guild.get_role(role_id) for role_id in role_ids]
+        mentions = [role.mention for role in roles if role is not None]
+        text = (
+            "Rôles autorisés : " + " ".join(mentions)
+            if mentions else "Aucun rôle supplémentaire configuré. Les membres avec **Gérer les salons** restent autorisés."
+        )
+        await interaction.response.send_message(text, ephemeral=True)
 
     @tickets.command(name="unclaim", description="[Staff] Libère la prise en charge du ticket actuel.")
     @app_commands.checks.has_permissions(manage_channels=True)

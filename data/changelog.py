@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.4",
+        "date": "16 décembre 2026",
+        "changes": [
+            "🙋 Le bouton « Prendre en charge » accepte désormais des rôles staff configurés, en plus de la permission Gérer les salons",
+            "🛠️ Nouvelles commandes `/tickets claim-role-add`, `claim-role-remove` et `claim-role-list`",
+        ],
+    },
+    {
         "version": "3.2.3",
         "date": "7 décembre 2026",
         "changes": [

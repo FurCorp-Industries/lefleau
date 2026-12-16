@@ -50,6 +50,15 @@ class TicketRoleDatabaseTests(unittest.IsolatedAsyncioTestCase):
             connection.close()
         self.assertEqual(count, 0)
 
+    async def test_claim_roles_are_unique_and_can_be_removed(self):
+        self.assertTrue(await db.add_ticket_claim_role(1, 20))
+        self.assertFalse(await db.add_ticket_claim_role(1, 20))
+        self.assertTrue(await db.add_ticket_claim_role(1, 30))
+        self.assertEqual(await db.list_ticket_claim_roles(1), [20, 30])
+        self.assertTrue(await db.remove_ticket_claim_role(1, 20))
+        self.assertFalse(await db.remove_ticket_claim_role(1, 20))
+        self.assertEqual(await db.list_ticket_claim_roles(1), [30])
+
 
 class LegacyTicketRoleMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_single_role_is_preserved(self):

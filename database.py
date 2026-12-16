@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS ticket_category_roles (
 );
 """
 
+CREATE_TICKET_CLAIM_ROLES_TABLE = """
+CREATE TABLE IF NOT EXISTS ticket_claim_roles (
+    guild_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, role_id)
+);
+"""
+
 CREATE_TICKETS_TABLE = """
 CREATE TABLE IF NOT EXISTS tickets (
     channel_id INTEGER PRIMARY KEY,
@@ -573,6 +581,7 @@ async def init_db():
         await db.execute(CREATE_MATERIALS_TABLE)
         await db.execute(CREATE_TICKET_CATEGORIES_TABLE)
         await db.execute(CREATE_TICKET_CATEGORY_ROLES_TABLE)
+        await db.execute(CREATE_TICKET_CLAIM_ROLES_TABLE)
         await db.execute(CREATE_TICKETS_TABLE)
         await db.execute(CREATE_TICKET_SETTINGS_TABLE)
         await db.execute(CREATE_TRACKED_TICKETS_TABLE)
@@ -1559,6 +1568,38 @@ async def get_ticket_category(guild_id: int, name: str) -> dict | None:
         )).fetchall()
         category["role_ids"] = [configured_role_id for (configured_role_id,) in role_rows]
         return category
+
+
+async def list_ticket_claim_roles(guild_id: int) -> list[int]:
+    """Liste les rôles autorisés à prendre les tickets en charge."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as db:
+        rows = await (await db.execute(
+            "SELECT role_id FROM ticket_claim_roles WHERE guild_id = ? ORDER BY role_id",
+            (guild_id,),
+        )).fetchall()
+        return [role_id for (role_id,) in rows]
+
+
+async def add_ticket_claim_role(guild_id: int, role_id: int) -> bool:
+    """Autorise un rôle à utiliser le bouton « Prendre en charge »."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "INSERT OR IGNORE INTO ticket_claim_roles (guild_id, role_id) VALUES (?, ?)",
+            (guild_id, role_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def remove_ticket_claim_role(guild_id: int, role_id: int) -> bool:
+    """Retire l'autorisation de prise en charge d'un rôle."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM ticket_claim_roles WHERE guild_id = ? AND role_id = ?",
+            (guild_id, role_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
 
 
 async def remove_ticket_category(guild_id: int, name: str) -> bool:
