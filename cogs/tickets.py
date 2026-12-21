@@ -302,10 +302,10 @@ class CloseTicketView(discord.ui.View):
             return
 
         is_owner = interaction.user.id == ticket["user_id"]
-        is_staff = interaction.user.guild_permissions.manage_channels
+        is_staff = await _can_claim_ticket(interaction.user)
         if not (is_owner or is_staff):
             await interaction.response.send_message(
-                "Seul l'auteur du ticket ou un membre du staff peut le fermer.", ephemeral=True
+                "Seul l'auteur du ticket, un membre du staff ou un rôle autorisé peut le fermer.", ephemeral=True
             )
             return
 
@@ -337,10 +337,10 @@ class Tickets(commands.Cog):
             return
 
         is_owner = interaction.user.id == ticket["user_id"]
-        is_staff = interaction.user.guild_permissions.manage_channels
+        is_staff = await _can_claim_ticket(interaction.user)
         if not (is_owner or is_staff):
             await interaction.response.send_message(
-                "Seul l'auteur du ticket ou un membre du staff peut le fermer.", ephemeral=True
+                "Seul l'auteur du ticket, un membre du staff ou un rôle autorisé peut le fermer.", ephemeral=True
             )
             return
 
