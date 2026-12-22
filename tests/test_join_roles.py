@@ -40,7 +40,7 @@ ROLES = {r.id: r for r in (EVERYONE, LOW, OTHER, HIGH, BOT_ROLE)}
 
 def make_guild(can_manage=True):
     me = SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=can_manage), top_role=BOT_ROLE)
-    return SimpleNamespace(id=42, me=me, get_role=ROLES.get, get_channel=lambda i: None, owner_id=1)
+    return SimpleNamespace(id=42, name='Serveur', me=me, get_role=ROLES.get, get_channel=lambda i: None, owner_id=1)
 
 
 def make_member(guild, bot=False, pending=False, roles=()):
@@ -151,10 +151,54 @@ class ApplyTests(unittest.IsolatedAsyncioTestCase):
             apply.assert_not_awaited()
 
 
+class DistributionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.cog = jr.JoinRoles(MagicMock())
+        self.guild = make_guild()
+        self.author = SimpleNamespace(id=40, guild_permissions=discord.Permissions(manage_roles=True), top_role=HIGH)
+        self.members = [make_member(self.guild, bot=True), make_member(self.guild),
+                        make_member(self.guild, roles=[LOW]), make_member(self.guild, pending=True)]
+        for idx, member in enumerate(self.members, 1):
+            member.id = idx
+        by_id = {m.id: m for m in [*self.members, self.author]}
+        self.guild.get_member = by_id.get
+        self.guild.chunked = False
+        self.guild.chunk = AsyncMock(return_value=self.members)
+        self.interaction = MagicMock(guild=self.guild, user=self.author)
+        self.interaction.response = AsyncMock()
+        self.interaction.edit_original_response = AsyncMock()
+
+    async def preview(self):
+        await self.cog.autorole_distribuer.callback(self.cog, self.interaction, LOW)
+        return self.interaction.edit_original_response.await_args.kwargs["view"]
+
+    async def test_confirmation_distributes_once_and_preserves_existing_roles(self):
+        view = await self.preview()
+        self.guild.chunk.assert_awaited_once_with(cache=True)
+        self.assertEqual(view.member_ids, [1, 2])
+        for member in self.members:
+            member.add_roles.assert_not_awaited()
+        self.members[1].roles.append(LOW)
+        await view.confirm.callback(self.interaction)
+        await view.confirm.callback(self.interaction)
+        self.members[0].add_roles.assert_awaited_once_with(LOW, reason="/autorole distribuer par 40")
+        for member in self.members[1:]:
+            member.add_roles.assert_not_awaited()
+        self.assertFalse(self.cog.distributions)
+
+    async def test_permission_revoked_after_preview(self):
+        view = await self.preview()
+        self.author.guild_permissions.manage_roles = False
+        await view.confirm.callback(self.interaction)
+        for member in self.members:
+            member.add_roles.assert_not_awaited()
+        self.assertIn("interrompue", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+
 class StructureTests(unittest.TestCase):
     def test_group_commands_and_permissions(self):
         names = {c.name for c in jr.JoinRoles.autorole.commands}
-        self.assertEqual(names, {"add", "remove", "list", "screening"})
+        self.assertEqual(names, {"add", "remove", "list", "screening", "distribuer"})
         self.assertTrue(jr.JoinRoles.autorole.default_permissions.manage_roles)
 
     def test_role_assign_problem(self):

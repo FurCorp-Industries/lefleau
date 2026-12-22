@@ -25,13 +25,80 @@ def target_matches(target: str, member: discord.Member) -> bool:
     return True
 
 
+class DistributionView(discord.ui.View):
+    def __init__(self, cog, author_id: int, role_id: int, member_ids: list[int]):
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.author_id = author_id
+        self.role_id = role_id
+        self.member_ids = member_ids
+        self.claimed = False
+
+    @discord.ui.button(label="Confirmer la distribution", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Seule la personne qui a lancé la commande peut confirmer.", ephemeral=True)
+            return
+        if self.claimed or guild.id in self.cog.distributions:
+            await interaction.response.send_message("Une distribution est déjà en cours ou a déjà été confirmée.", ephemeral=True)
+            return
+        self.claimed = True
+        self.stop()
+        self.cog.distributions.add(guild.id)
+        try:
+            await interaction.response.edit_message(content="Distribution en cours…", view=None)
+            added = failed = skipped = 0
+            reason = f"/autorole distribuer par {interaction.user.id}"
+            problem = None
+            for member_id in self.member_ids:
+                role = guild.get_role(self.role_id)
+                problem = distribution_problem(guild, role, guild.get_member(self.author_id))
+                if problem:
+                    break
+                member = guild.get_member(member_id)
+                if member is None or member.pending or role in member.roles:
+                    skipped += 1
+                    continue
+                try:
+                    await member.add_roles(role, reason=reason)
+                    added += 1
+                except discord.HTTPException:
+                    failed += 1
+            report = (f"Distribution du rôle <@&{self.role_id}> sur **{guild.name}** : "
+                      f"{added} attribution(s), {skipped} membre(s) ignoré(s), {failed} échec(s).")
+            if problem:
+                remaining = len(self.member_ids) - added - skipped - failed
+                report += f" Distribution interrompue, {remaining} restant(s). {problem}"
+            logger.info("Distribution %s par %s : %s", guild.id, self.author_id, report)
+            try:
+                await interaction.edit_original_response(content=report, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                # Le jeton d'interaction expire après 15 minutes sur les grands serveurs.
+                try:
+                    await interaction.user.send(report, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    logger.warning("Bilan disponible uniquement dans le journal pour le serveur %s", guild.id)
+        finally:
+            self.cog.distributions.discard(guild.id)
+
+
+def distribution_problem(guild, role, author):
+    if author is None or not author.guild_permissions.manage_roles:
+        return "Tu dois posséder la permission **Gérer les rôles**."
+    if role is None:
+        return "Ce rôle n’existe plus."
+    return role_assign_problem(guild, role, author, privileged=guild.owner_id == author.id)
+
+
 class JoinRoles(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.distributions: set[int] = set()
 
     autorole = app_commands.Group(
         name="autorole",
-        description="[Admin] Rôles donnés automatiquement à l'arrivée.",
+        description="[Admin] Rôles d’arrivée et distribution aux membres.",
         guild_only=True,
         default_permissions=discord.Permissions(manage_roles=True),
     )
@@ -103,6 +170,29 @@ class JoinRoles(commands.Cog):
     # ------------------------------------------------------------------
     # Commandes
     # ------------------------------------------------------------------
+
+    @autorole.command(name="distribuer", description="Donne un rôle à tous les membres actuels, bots inclus, après confirmation.")
+    @app_commands.describe(role="Rôle à distribuer aux membres du serveur")
+    @app_commands.checks.has_permissions(manage_roles=True)
+    async def autorole_distribuer(self, interaction: discord.Interaction, role: discord.Role):
+        guild = interaction.guild
+        problem = distribution_problem(guild, role, interaction.user)
+        if problem or guild.id in self.distributions:
+            await interaction.response.send_message(problem or "Une distribution est déjà en cours.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        members = guild.members if guild.chunked else await guild.chunk(cache=True)
+        targets = [m.id for m in members if not m.pending and role not in m.roles]
+        if not targets:
+            await interaction.edit_original_response(content="Aucun membre éligible n’a besoin de ce rôle.")
+            return
+        await interaction.edit_original_response(
+            content=(f"Distribuer {role.mention} à **{len(targets)} membre(s)**, bots inclus ? "
+                     "Les membres en attente de validation du règlement sont exclus. "
+                     "Tu as 90 secondes pour confirmer."),
+            view=DistributionView(self, interaction.user.id, role.id, targets),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @autorole.command(name="add", description="Ajoute un rôle donné automatiquement aux nouveaux arrivants.")
     @app_commands.describe(role="Rôle à donner à l'arrivée", cible="Qui reçoit ce rôle (par défaut : tout le monde)")

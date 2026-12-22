@@ -10,6 +10,13 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.6",
+        "date": "22 décembre 2026",
+        "changes": [
+            "La commande `/autorole distribuer` permet de donner un rôle aux membres actuels après confirmation.",
+        ],
+    },
+    {
         "version": "3.2.4",
         "date": "16 décembre 2026",
         "changes": [
