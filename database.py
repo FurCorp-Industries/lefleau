@@ -14,6 +14,7 @@ import aiosqlite
 from datetime import datetime, timezone
 
 import config
+from utils.level_curve import MAX_XP, advance, level_from_xp, progress_at_import
 
 # --- Requêtes de création des tables ---
 
@@ -523,6 +524,15 @@ CREATE TABLE IF NOT EXISTS ryukai_xp (
 );
 """
 
+CREATE_LEVEL_ROLE_BOOSTS = """
+CREATE TABLE IF NOT EXISTS level_role_boosts (
+    guild_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 1000),
+    PRIMARY KEY (guild_id, role_id)
+);
+"""
+
 CREATE_LEVELING_SETTINGS_TABLE = """
 CREATE TABLE IF NOT EXISTS leveling_settings (
     guild_id INTEGER PRIMARY KEY,
@@ -613,6 +623,7 @@ async def init_db():
         await db.execute(CREATE_RYUKAI_STATS_TABLE)
         await db.execute(CREATE_RYUKAI_XP_TABLE)
         await db.execute(CREATE_LEVELING_SETTINGS_TABLE)
+        await db.execute(CREATE_LEVEL_ROLE_BOOSTS)
         await db.execute(CREATE_RYUKAI_WAR_RESULTS_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_PARTICIPANTS_TABLE)
         await db.execute(CREATE_RYUKAI_ACCESS_ROLES_TABLE)
@@ -692,6 +703,7 @@ async def init_db():
         # Migrations : ajoute les colonnes manquantes sans effacer les
         # données existantes des joueurs, pour les bases créées avant
         # l'ajout du système de boss / des quêtes / du multi-équipement.
+        await db.execute("BEGIN IMMEDIATE")
         if not await _column_exists(db, "users", "last_attack"):
             await db.execute("ALTER TABLE users ADD COLUMN last_attack TEXT DEFAULT NULL")
 
@@ -705,6 +717,19 @@ async def init_db():
             await db.execute("ALTER TABLE inventory ADD COLUMN level INTEGER NOT NULL DEFAULT 1")
         if not await _column_exists(db, "ryukai_xp", "last_xp_at"):
             await db.execute("ALTER TABLE ryukai_xp ADD COLUMN last_xp_at TEXT DEFAULT NULL")
+
+        if not await _column_exists(db, "ryukai_xp", "xp_in_level"):
+            await db.execute("ALTER TABLE ryukai_xp ADD COLUMN xp_in_level INTEGER NOT NULL DEFAULT 0")
+            await db.execute("ALTER TABLE ryukai_xp ADD COLUMN xp_hundredths INTEGER NOT NULL DEFAULT 0")
+            # Les niveaux issus de l'ancienne formule se reconnaissent après un gain de message.
+            # Un import sans niveau était enregistré au niveau zéro.
+            await db.create_function("curve_level", 1, level_from_xp)
+            await db.create_function("curve_progress", 2, progress_at_import)
+            await db.execute(
+                "UPDATE ryukai_xp SET level=curve_level(xp) WHERE level=0 "
+                "OR (last_xp_at IS NOT NULL AND level=CAST(xp / 100 AS INTEGER))"
+            )
+            await db.execute("UPDATE ryukai_xp SET xp_in_level=curve_progress(xp, level)")
 
         if not await _column_exists(db, "users", "multi_fruit_unlocked"):
             await db.execute("ALTER TABLE users ADD COLUMN multi_fruit_unlocked INTEGER NOT NULL DEFAULT 0")
@@ -2967,9 +2992,10 @@ async def import_ryukai_xp(guild_id: int, records: list[tuple[int, int, int]]) -
         await conn.execute("BEGIN IMMEDIATE")
         now = _now_iso()
         await conn.executemany(
-            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, imported_at=excluded.imported_at",
-            [(guild_id, user_id, xp, level, now) for user_id, xp, level in records],
+            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at, xp_in_level) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, imported_at=excluded.imported_at, "
+            "xp_in_level=excluded.xp_in_level, xp_hundredths=0",
+            [(guild_id, user_id, xp, level, now, progress_at_import(xp, level)) for user_id, xp, level in records],
         )
         await conn.commit()
         return len(records)
@@ -3028,12 +3054,21 @@ async def set_leveling_settings(
     return await get_leveling_settings(guild_id)
 
 
-def _level_from_xp(xp: int) -> int:
-    """Progression lisible : un niveau tous les 100 XP."""
-    return max(0, xp // 100)
+async def set_level_role_boost(guild_id: int, role_id: int, percent: int):
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        if percent == 0:
+            await conn.execute("DELETE FROM level_role_boosts WHERE guild_id=? AND role_id=?", (guild_id, role_id))
+        else:
+            await conn.execute(
+                "INSERT INTO level_role_boosts VALUES (?, ?, ?) ON CONFLICT(guild_id, role_id) "
+                "DO UPDATE SET percent=excluded.percent", (guild_id, role_id, percent),
+            )
+        await conn.commit()
 
 
-async def grant_message_xp(guild_id: int, user_id: int, xp_award: int, cooldown_seconds: int) -> dict | None:
+async def grant_message_xp(
+    guild_id: int, user_id: int, xp_award: int, cooldown_seconds: int, role_ids=(),
+) -> dict | None:
     """Crédite des XP de message dans une transaction et signale un passage de niveau.
 
     Le retour est ``None`` lorsqu'un message arrive pendant le cooldown.
@@ -3044,7 +3079,7 @@ async def grant_message_xp(guild_id: int, user_id: int, xp_award: int, cooldown_
         conn.row_factory = aiosqlite.Row
         await conn.execute("BEGIN IMMEDIATE")
         row = await (await conn.execute(
-            "SELECT xp, level, last_xp_at FROM ryukai_xp WHERE guild_id=? AND user_id=?",
+            "SELECT xp, level, last_xp_at, xp_in_level, xp_hundredths FROM ryukai_xp WHERE guild_id=? AND user_id=?",
             (guild_id, user_id),
         )).fetchone()
         if row and row["last_xp_at"]:
@@ -3058,13 +3093,24 @@ async def grant_message_xp(guild_id: int, user_id: int, xp_award: int, cooldown_
 
         old_xp = int(row["xp"]) if row else 0
         old_level = int(row["level"]) if row else 0
-        new_xp = old_xp + max(1, xp_award)
-        new_level = max(old_level, _level_from_xp(new_xp))
+        bonus = 0
+        if role_ids:
+            placeholders = ",".join("?" for _ in role_ids)
+            boost = await (await conn.execute(
+                f"SELECT MAX(percent) FROM level_role_boosts WHERE guild_id=? AND role_id IN ({placeholders})",
+                (guild_id, *role_ids),
+            )).fetchone()
+            bonus = boost[0] or 0
+        credit = max(1, xp_award) * (100 + bonus) + (row["xp_hundredths"] if row else 0)
+        award, remainder = divmod(credit, 100)
+        new_xp = min(MAX_XP, old_xp + award)
+        new_level, progress = advance(old_level, row["xp_in_level"] if row else 0, new_xp - old_xp)
         await conn.execute(
-            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at, last_xp_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp=excluded.xp, level=excluded.level, last_xp_at=excluded.last_xp_at",
-            (guild_id, user_id, new_xp, new_level, now_iso, now_iso),
+            "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at, last_xp_at, xp_in_level, xp_hundredths) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+            "xp=excluded.xp, level=excluded.level, last_xp_at=excluded.last_xp_at, "
+            "xp_in_level=excluded.xp_in_level, xp_hundredths=excluded.xp_hundredths",
+            (guild_id, user_id, new_xp, new_level, now_iso, now_iso, progress, remainder),
         )
         await conn.commit()
         return {"xp": new_xp, "level": new_level, "leveled_up": new_level > old_level}

@@ -1,5 +1,6 @@
 """Système de niveaux autonome, distinct des commandes de war RYUKAI."""
 
+import asyncio
 import re
 from urllib.parse import urlparse
 
@@ -73,6 +74,7 @@ class Levels(commands.Cog):
             message.author.id,
             settings["xp_per_message"],
             settings["cooldown_seconds"],
+            role_ids=[role.id for role in message.author.roles],
         )
         if not result or not result["leveled_up"]:
             return
@@ -133,6 +135,17 @@ class Levels(commands.Cog):
             f"Salon : {channel.mention if isinstance(channel, discord.TextChannel) else 'non configuré'}"
         )
         await interaction.response.send_message(embed=discord.Embed(title="RYUKAI // LEVEL SYSTEM", description=text, color=RYUKAI_RED), ephemeral=True)
+
+    @levels.command(name="boost-role", description="[Admin] Configure le bonus d’XP par message d’un rôle.")
+    @app_commands.describe(role="Rôle concerné", pourcentage="Bonus de 1 à 1000 %. Mets 0 pour le retirer.")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def boost_role(self, interaction: discord.Interaction, role: discord.Role,
+                         pourcentage: app_commands.Range[int, 0, 1000]):
+        await db.set_level_role_boost(interaction.guild_id, role.id, pourcentage)
+        message = (f"{role.mention} reçoit **+{pourcentage} %** d’XP par message. "
+                   "Si plusieurs rôles s’appliquent, seul le bonus le plus élevé compte."
+                   if pourcentage else f"Bonus d’XP retiré pour {role.mention}.")
+        await interaction.response.send_message(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @levels.command(name="config", description="[Admin] Configure l'XP et les annonces de niveau.")
     @app_commands.describe(
@@ -200,6 +213,7 @@ class Levels(commands.Cog):
         if fichier and (not fichier.filename.lower().endswith((".csv", ".json")) or (mapping and not mapping.filename.lower().endswith((".csv", ".json")))):
             await interaction.response.send_message("Utilise uniquement un fichier CSV ou JSON (et un mapping CSV/JSON).", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         try:
             if url:
                 parsed = urlparse(url)
@@ -217,14 +231,14 @@ class Levels(commands.Cog):
                 assert fichier is not None
                 id_mapping = parse_mapping((await mapping.read()).decode("utf-8-sig"), mapping.filename) if mapping else None
                 preview = parse_xp_import((await fichier.read()).decode("utf-8-sig"), fichier.filename, id_mapping)
-        except aiohttp.ClientError:
-            await interaction.response.send_message("Impossible de joindre DraftBot. Réessaie plus tard ou utilise un export CSV/JSON.", ephemeral=True)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            await interaction.followup.send("Impossible de joindre DraftBot. Réessaie plus tard ou utilise un export CSV/JSON.", ephemeral=True)
             return
         except UnicodeDecodeError:
-            await interaction.response.send_message("Les fichiers doivent être encodés en UTF-8.", ephemeral=True)
+            await interaction.followup.send("Les fichiers doivent être encodés en UTF-8.", ephemeral=True)
             return
         except DraftBotImportError as error:
-            await interaction.response.send_message(f"Import refusé : {error}", ephemeral=True)
+            await interaction.followup.send(f"Import refusé : {error}", ephemeral=True)
             return
         examples = "\n".join(
             f"<@{record.user_id}> — niveau **{record.level}**, **{record.xp} XP**" for record in preview.records[:10]
@@ -238,7 +252,7 @@ class Levels(commands.Cog):
         embed = discord.Embed(title="RYUKAI // PRÉVISUALISATION XP", description=f"Source : {source}\n{summary}", color=RYUKAI_RED)
         embed.add_field(name="Aperçu (10 premiers)", value=examples or "Aucun profil", inline=False)
         embed.set_footer(text="Aucune donnée n'est écrite avant la confirmation.")
-        await interaction.response.send_message(embed=embed, view=ImportXPView(interaction.user.id, interaction.guild_id, preview), ephemeral=True)
+        await interaction.followup.send(embed=embed, view=ImportXPView(interaction.user.id, interaction.guild_id, preview), ephemeral=True)
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         message = "Permission **Gérer le serveur** requise." if isinstance(error, app_commands.MissingPermissions) else "Impossible de gérer les niveaux."

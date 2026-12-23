@@ -16,6 +16,9 @@ import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
+from decimal import Decimal
+
+from utils.level_curve import MAX_XP, level_from_xp
 
 
 class DraftBotImportError(ValueError):
@@ -39,14 +42,17 @@ class ImportPreview:
 
 def _draftbot_number(value: str) -> int:
     """Convertit les nombres français rendus par la page publique (ex. 303,3 k)."""
-    normalised = value.replace("\u00a0", " ").replace(" ", "").lower().replace(",", ".")
+    normalised = "".join(value.split()).lower().replace(",", ".")
     multiplier = 1
     if normalised.endswith("k"):
         normalised, multiplier = normalised[:-1], 1_000
     elif normalised.endswith("m"):
         normalised, multiplier = normalised[:-1], 1_000_000
     try:
-        return int(float(normalised) * multiplier)
+        number = int(Decimal(normalised) * multiplier)
+        if number > MAX_XP:
+            raise DraftBotImportError("Le total XP dépasse la limite de stockage.")
+        return number
     except ValueError as error:
         raise DraftBotImportError("Une valeur XP de la page DraftBot est invalide.") from error
 
@@ -60,8 +66,10 @@ class _DraftBotLevelsParser(HTMLParser):
         self.members: list[tuple[int, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        if tag in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            return
         identifier = next((value for _, value in attrs if value and re.fullmatch(r"\d{15,22}", value)), None)
-        node = {"id": int(identifier) if identifier else None, "text": []}
+        node = {"tag": tag, "id": int(identifier) if identifier else None, "text": []}
         self.stack.append(node)
 
     def handle_data(self, data: str):
@@ -69,11 +77,11 @@ class _DraftBotLevelsParser(HTMLParser):
             node["text"].append(data)
 
     def handle_endtag(self, tag: str):
-        if not self.stack:
+        if not self.stack or self.stack[-1]["tag"] != tag:
             return
         node = self.stack.pop()
         if node["id"] is not None:
-            self.members.append((node["id"], " ".join(node["text"])))
+            self.members.append((node["id"], "|".join(t.strip() for t in node["text"] if t.strip())))
 
 
 def parse_draftbot_levels_page(html: str) -> ImportPreview:
@@ -84,9 +92,13 @@ def parse_draftbot_levels_page(html: str) -> ImportPreview:
     # Le bloc rendu contient notamment « niveau », « XP total », « XP actuel »
     # et « prochain ». On ne retient que le niveau et le total, scellés dans le
     # même élément que l'ID Discord public.
-    pattern = re.compile(r"(?:^|\s)(\d{1,4})\s+([\d\s\u00a0.,]+[kKmM]?)\s+Total\b")
+    # Garder les frontières HTML : le rang, le niveau et le total peuvent être
+    # trois nombres adjacents. Les espaces internes au total séparent les milliers.
+    number = r"\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?(?:\s*[kKmM])?"
+    pattern = re.compile(rf"(?:^|\|)(\d{{1,4}})\|({number})(?:\s+|\|)Total\b", re.I)
+    inline = re.compile(r"(?:^|[\s|])(\d{1,4})\s+(\d+(?:[.,]\d+)?(?:\s*[kKmM])?)\s+Total\b", re.I)
     for user_id, text in parser.members:
-        match = pattern.search(" ".join(text.split()))
+        match = pattern.search(text) or inline.search(text)
         if not match:
             continue
         records[user_id] = XPRecord(user_id, _draftbot_number(match.group(2)), int(match.group(1)))
@@ -139,6 +151,8 @@ def _as_non_negative(value: Any, label: str, row_number: int) -> int:
         number = int(str(value).strip())
     except (TypeError, ValueError) as error:
         raise DraftBotImportError(f"Ligne {row_number} : {label} doit être un entier.") from error
+    if number > MAX_XP:
+        raise DraftBotImportError(f"Ligne {row_number} : {label} dépasse la limite de stockage.")
     if number < 0:
         raise DraftBotImportError(f"Ligne {row_number} : {label} ne peut pas être négatif.")
     return number
@@ -167,6 +181,7 @@ def parse_xp_import(text: str, filename: str, mapping: dict[str, int] | None = N
     if len(rows) > 10_000:
         raise DraftBotImportError("Le fichier dépasse la limite de 10 000 lignes.")
     merged: dict[int, XPRecord] = {}
+    explicit_levels: dict[int, int] = {}
     mapped_rows = duplicates = 0
     for index, row in enumerate(rows, 2):
         discord_value = row.get("discord_id") or row.get("discord_user_id")
@@ -181,14 +196,16 @@ def parse_xp_import(text: str, filename: str, mapping: dict[str, int] | None = N
                 f"Ligne {index} : discord_id absent. Fournis un fichier de mapping draftbot_id,discord_id."
             )
         xp = _as_non_negative(row.get("xp", row.get("experience")), "xp", index)
-        level = _as_non_negative(row.get("level", row.get("niveau")), "level", index)
+        source_level = row.get("level", row.get("niveau"))
+        if source_level not in (None, ""):
+            level = _as_non_negative(source_level, "level", index)
+            explicit_levels[user_id] = max(level, explicit_levels.get(user_id, 0))
         if "xp" not in row and "experience" not in row and "level" not in row and "niveau" not in row:
             raise DraftBotImportError(f"Ligne {index} : colonne xp/experience ou level/niveau requise.")
         current = merged.get(user_id)
-        record = XPRecord(user_id, xp, level)
         if current:
             duplicates += 1
             # Un export répété ne doit jamais faire régresser un profil.
-            record = XPRecord(user_id, max(current.xp, xp), max(current.level, level))
-        merged[user_id] = record
+            xp = max(current.xp, xp)
+        merged[user_id] = XPRecord(user_id, xp, explicit_levels.get(user_id, level_from_xp(xp)))
     return ImportPreview(list(merged.values()), len(rows), duplicates, mapped_rows)

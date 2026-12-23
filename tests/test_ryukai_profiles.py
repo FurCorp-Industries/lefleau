@@ -1,4 +1,6 @@
+from contextlib import closing
 import os
+import sqlite3
 import tempfile
 import unittest
 
@@ -72,3 +74,38 @@ class RyukaiDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((gained["xp"], gained["level"]), (100, 1))
         self.assertIsNone(await db.grant_message_xp(20, 10, 10, 60))
 
+
+    async def test_boosted_message_awards(self):
+        await db.set_level_role_boost(20, 1, 25)
+        await db.set_level_role_boost(20, 2, 50)
+        first = await db.grant_message_xp(20, 10, 3, 0, [1, 2])
+        self.assertEqual(first["xp"], 4)
+        self.assertIsNone(await db.grant_message_xp(20, 10, 3, 60, [1, 2]))
+        second = await db.grant_message_xp(20, 10, 3, 0, [1, 2])
+        self.assertEqual(second["xp"], 9)
+        await db.set_level_role_boost(20, 2, 0)
+        third = await db.grant_message_xp(20, 10, 4, 0, [1, 2])
+        self.assertEqual(third["xp"], 14)
+        other = await db.grant_message_xp(21, 10, 4, 0, [1, 2])
+        self.assertEqual(other["xp"], 4)
+
+    async def test_imported_level_progresses_at_its_own_cost(self):
+        await db.import_ryukai_xp(20, [(10, 303_300, 8)])
+        result = await db.grant_message_xp(20, 10, 1, 0)
+        self.assertEqual((result["level"], result["xp"], result["leveled_up"]), (8, 303_301, False))
+        from utils.level_curve import THRESHOLDS
+        result = await db.grant_message_xp(20, 10, THRESHOLDS[9] - THRESHOLDS[8] - 1, 0)
+        self.assertEqual((result["level"], result["leveled_up"]), (9, True))
+
+    async def test_migration_of_legacy_totals_and_imported_levels(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DROP TABLE ryukai_xp")
+            conn.execute(db.CREATE_RYUKAI_XP_TABLE)
+            conn.execute("ALTER TABLE ryukai_xp ADD COLUMN last_xp_at TEXT")
+            conn.executemany("INSERT INTO ryukai_xp VALUES (20, ?, 303300, ?, 'old', ?)",
+                             [(1, 3033, 'old'), (2, 0, None), (3, 48, None)])
+        await db.init_db()
+        await db.init_db()
+        rows = await db.get_leveling_leaderboard(20)
+        self.assertEqual([(r["user_id"], r["xp"], r["level"]) for r in rows],
+                         [(1, 303300, 52), (2, 303300, 52), (3, 303300, 48)])

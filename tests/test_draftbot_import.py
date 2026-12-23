@@ -28,3 +28,16 @@ class DraftBotImportTests(unittest.TestCase):
             '<div data-user="123456789012345"><span>1</span><span>52</span><span>303,3 k Total</span><span>4,1 k Actuel</span></div>'
         )
         self.assertEqual((preview.records[0].user_id, preview.records[0].level, preview.records[0].xp), (123456789012345, 52, 303_300))
+
+    def test_xp_only_and_explicit_zero_levels(self):
+        preview = parse_xp_import(
+            "discord_id,xp,level\n123456789012345,303300,\n123456789012346,500,0", "xp.csv"
+        )
+        self.assertEqual([r.level for r in preview.records], [52, 0])
+
+    def test_separate_fields_with_grouped_xp(self):
+        preview = parse_draftbot_levels_page(
+            '<div data-user="123456789012345"><img src="a"><b>2</b><i>52</i>'
+            '<span>303 300</span><em>Total</em></div>'
+        )
+        self.assertEqual((preview.records[0].level, preview.records[0].xp), (52, 303_300))

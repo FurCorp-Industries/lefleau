@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.7",
+        "date": "24 décembre 2026",
+        "changes": [
+            "Les paliers d’XP augmentent de 12 % par niveau. L’import conserve le niveau indiqué par DraftBot.",
+            "La commande /levels boost-role règle un bonus d’XP par message pour un rôle.",
+        ],
+    },
+    {
         "version": "3.2.6",
         "date": "22 décembre 2026",
         "changes": [
