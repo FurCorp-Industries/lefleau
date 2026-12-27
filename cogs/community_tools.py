@@ -789,7 +789,8 @@ class CommunityTools(commands.Cog):
 
     async def claim_prize(self, interaction):
         mid = interaction.message.id
-        await interaction.response.defer(ephemeral=True)
+        # Sur un bouton, thinking=True crée une réponse séparée du message du tirage.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.claim_locks.setdefault(mid, asyncio.Lock()):
             giveaway = await db.get_giveaway(mid)
             if not giveaway or giveaway["guild_id"] != interaction.guild_id:
@@ -853,7 +854,7 @@ class CommunityTools(commands.Cog):
             embed.add_field(name="Tirage clos pour les places restantes", value="Aucun autre participant éligible.", inline=False)
         add_saved_giveaway_fields(embed, giveaway)
         pending = any(r["state"] in ("new", "pending") for r in rows)
-        await message.edit(embed=embed, view=GiveawayClaimView(self) if pending else None)
+        await message.edit(content=None, embed=embed, view=GiveawayClaimView(self) if pending else None)
         if fresh:
             mentions = ", ".join(f"<@{r['user_id']}>" for r in fresh)
             await channel.send(f"🎁 {mentions} — réclamez votre lot sur le message du tirage : {message.jump_url}",

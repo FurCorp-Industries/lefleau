@@ -10,6 +10,13 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.12",
+        "date": "28 décembre 2026",
+        "changes": [
+            "Le bouton Réclamer mon lot répond en privé à la personne qui clique. Seul le gagnant reçoit le lien vers son ticket, y compris au deuxième clic.",
+        ],
+    },
+    {
         "version": "3.2.11",
         "date": "27 décembre 2026",
         "changes": [

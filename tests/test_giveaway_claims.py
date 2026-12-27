@@ -3,7 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from weakref import WeakValueDictionary
 
 import discord
@@ -52,6 +52,26 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await claims.reserve(7, first), ("claimed", 112))
             self.assertNotIn(7, await claims.due_ids(300))
 
+    async def test_nonwinner_receives_private_refusal_and_winner_can_still_claim(self):
+        await claims.draw(7, [20], initial=True)
+        await claims.published(7, 2**40)
+        cog = CommunityTools.__new__(CommunityTools)
+        cog.claim_locks = WeakValueDictionary()
+        cog.open_prize_ticket = AsyncMock()
+        message = MagicMock(id=7, edit=AsyncMock())
+        click = MagicMock(message=message, guild_id=1, user=MagicMock(id=99))
+        click.response = AsyncMock()
+        click.edit_original_response = AsyncMock()
+
+        await cog.claim_prize(click)
+
+        click.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        click.edit_original_response.assert_awaited_once_with(
+            content="Tu ne disposes pas d’un lot à réclamer dans le délai de ce tirage.")
+        message.edit.assert_not_awaited()
+        cog.open_prize_ticket.assert_not_awaited()
+        self.assertEqual(await claims.reserve(7, 20), ("opening", None))
+
     async def test_two_button_clicks_open_one_ticket(self):
         await claims.draw(7, [20], initial=True)
         await claims.published(7, 2**40)
@@ -67,6 +87,12 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
         click.edit_original_response = AsyncMock()
         with patch.object(db, "get_ticket_category", AsyncMock(return_value={"name":"lots"})):
             await asyncio.gather(cog.claim_prize(click), cog.claim_prize(click))
+        self.assertEqual(click.response.defer.await_args_list, [
+            call(ephemeral=True, thinking=True), call(ephemeral=True, thinking=True)])
+        self.assertEqual(click.edit_original_response.await_args_list, [
+            call(content="Ton lot est réclamé. Ton ticket : <#42>"),
+            call(content="Tu as déjà réclamé ce lot. Ticket : <#42>")])
+        click.message.edit.assert_not_called()
         tickets.open_category_ticket.assert_awaited_once()
         self.assertEqual(await claims.reserve(7, 20), ("claimed", 42))
 
@@ -101,6 +127,7 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
         rows = await claims.current(7)
         self.assertEqual([r["user_id"] for r in rows], first)
         self.assertTrue(all(r["state"] == "pending" for r in rows))
+        self.assertIsNone(message.edit.await_args.kwargs["content"])
         self.assertTrue(message.edit.await_args.kwargs["view"].is_persistent())
         self.assertIn("Condition libre", [f.value for f in message.edit.await_args.kwargs["embed"].fields])
         self.assertFalse(await db.enter_giveaway(7, 99))
