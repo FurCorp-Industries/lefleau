@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.8",
+        "date": "27 décembre 2026",
+        "changes": [
+            "/levels retirer-xp ajuste l’expérience et le niveau d’un membre.",
+            "La Marine envoie un avis privé avant les sanctions du bot et les consigne dans les logs de sanctions.",
+        ],
+    },
+    {
         "version": "3.2.7",
         "date": "24 décembre 2026",
         "changes": [

@@ -109,3 +109,14 @@ class RyukaiDatabaseTests(unittest.IsolatedAsyncioTestCase):
         rows = await db.get_leveling_leaderboard(20)
         self.assertEqual([(r["user_id"], r["xp"], r["level"]) for r in rows],
                          [(1, 303300, 52), (2, 303300, 52), (3, 303300, 48)])
+
+    async def test_xp_removal_respects_import_and_guild(self):
+        await db.import_ryukai_xp(20, [(10, 303_300, 8)])
+        await db.grant_message_xp(20, 10, 10, 60)
+        self.assertEqual(await db.remove_level_xp(20, 10, 10), (10, 303_300, 8))
+        self.assertEqual(await db.remove_level_xp(20, 10, 1), (1, 303_299, 7))
+        self.assertEqual(await db.remove_level_xp(21, 10, 50), (0, 0, 0))
+        self.assertIsNone(await db.grant_message_xp(20, 10, 1, 60))
+        self.assertEqual(await db.remove_level_xp(20, 10, 400_000), (303_299, 0, 0))
+        with self.assertRaises(ValueError):
+            await db.remove_level_xp(20, 10, -5)

@@ -14,6 +14,7 @@ from discord.ext import commands
 
 import config
 import database as db
+from utils.sanctions import notify_sanction, record_sanction
 from utils.helpers import parse_duration, format_duration
 
 # Permissions liées à la modération, vérifiées par /modperms et /modroles
@@ -69,13 +70,21 @@ class Moderation(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    async def _record_sanction(self, interaction: discord.Interaction, membre: discord.abc.User,
-                               sanction_type: str, raison: str, duration_seconds: int | None = None):
-        registry = self.bot.get_cog("CommunityTools")
-        if registry is not None:
-            await registry.record_sanction(
-                interaction.guild, membre, sanction_type, interaction.user, raison, duration_seconds
+    async def _prepare_sanction(self, interaction, member, kind, reason, duration=None):
+        guild = interaction.guild
+        permission = {"ban": "ban_members", "kick": "kick_members", "timeout": "moderate_members"}.get(kind)
+        if permission and (
+            member.id == guild.owner_id or member == guild.me or guild.me is None
+            or not getattr(guild.me.guild_permissions, permission) or member.top_role >= guild.me.top_role
+            or (member.top_role >= interaction.user.top_role and interaction.user.id != guild.owner_id)
+            or (kind == "timeout" and member.guild_permissions.administrator)
+        ):
+            await interaction.response.send_message(
+                "Les permissions ou la hiérarchie des rôles empêchent cette sanction.", ephemeral=True
             )
+            return None
+        await interaction.response.defer()
+        return await notify_sanction(guild, member, kind, reason, duration)
 
     # ------------------------------------------------------------------
     # /kick
@@ -90,36 +99,26 @@ class Moderation(commands.Cog):
         membre: discord.Member,
         raison: str = "Aucune raison fournie",
     ):
-        if membre.top_role >= interaction.user.top_role and interaction.user.id != interaction.guild.owner_id:
-            embed = discord.Embed(
-                title="❌ Grade insuffisant",
-                description="Tu ne peux pas expulser un membre de rang égal ou supérieur au tien.",
-                color=config.COLOR_ERROR,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        notice = await self._prepare_sanction(interaction, membre, "kick", raison)
+        if notice is None:
             return
 
         try:
-            await membre.kick(reason=f"{raison} — par {interaction.user}")
-        except discord.Forbidden:
-            embed = discord.Embed(
-                title="❌ Permission refusée",
-                description="Je n'ai pas la permission d'expulser ce membre (rôle trop haut ?).",
-                color=config.COLOR_ERROR,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await membre.kick(reason=f"{raison} — par {interaction.user}"[:512])
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Discord n’a pas confirmé la sanction. Vérifie le journal d’audit.")
             return
 
-        await self._record_sanction(interaction, membre, "kick", raison)
+        await record_sanction(self.bot, interaction.guild, membre, "kick", interaction.user, raison, notice=notice)
 
         embed = discord.Embed(
             title="⚓ Membre expulsé par la Marine",
             description=f"**{membre}** a été escorté hors d'Impel Down (le serveur).",
             color=config.COLOR_MARINE,
         )
-        embed.add_field(name="Raison", value=raison, inline=False)
+        embed.add_field(name="Raison", value=raison[:1024], inline=False)
         embed.set_footer(text=f"Ordre exécuté par {interaction.user.display_name}")
-        await interaction.response.send_message(embed=embed)
+        await interaction.edit_original_response(embed=embed)
 
     # ------------------------------------------------------------------
     # /ban
@@ -134,36 +133,26 @@ class Moderation(commands.Cog):
         membre: discord.Member,
         raison: str = "Aucune raison fournie",
     ):
-        if membre.top_role >= interaction.user.top_role and interaction.user.id != interaction.guild.owner_id:
-            embed = discord.Embed(
-                title="❌ Grade insuffisant",
-                description="Tu ne peux pas bannir un membre de rang égal ou supérieur au tien.",
-                color=config.COLOR_ERROR,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        notice = await self._prepare_sanction(interaction, membre, "ban", raison)
+        if notice is None:
             return
 
         try:
-            await membre.ban(reason=f"{raison} — par {interaction.user}")
-        except discord.Forbidden:
-            embed = discord.Embed(
-                title="❌ Permission refusée",
-                description="Je n'ai pas la permission de bannir ce membre (rôle trop haut ?).",
-                color=config.COLOR_ERROR,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await membre.ban(reason=f"{raison} — par {interaction.user}"[:512])
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Discord n’a pas confirmé la sanction. Vérifie le journal d’audit.")
             return
 
-        await self._record_sanction(interaction, membre, "ban", raison)
+        await record_sanction(self.bot, interaction.guild, membre, "ban", interaction.user, raison, notice=notice)
 
         embed = discord.Embed(
             title="⛓️ Membre banni — Envoyé à Impel Down",
             description=f"**{membre}** a été banni définitivement du serveur.",
             color=config.COLOR_MARINE,
         )
-        embed.add_field(name="Raison", value=raison, inline=False)
+        embed.add_field(name="Raison", value=raison[:1024], inline=False)
         embed.set_footer(text=f"Ordre exécuté par {interaction.user.display_name}")
-        await interaction.response.send_message(embed=embed)
+        await interaction.edit_original_response(embed=embed)
 
     # ------------------------------------------------------------------
     # /unban
@@ -243,8 +232,12 @@ class Moderation(commands.Cog):
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
+        notice = await self._prepare_sanction(interaction, membre, "warn", raison)
+        if notice is None:
+            return
+
         warning_id = await db.add_warning(interaction.guild_id, membre.id, interaction.user.id, raison)
-        await self._record_sanction(interaction, membre, "warn", raison)
+        await record_sanction(self.bot, interaction.guild, membre, "warn", interaction.user, raison, notice=notice)
         total = await db.get_warning_count(interaction.guild_id, membre.id)
 
         embed = discord.Embed(
@@ -252,23 +245,11 @@ class Moderation(commands.Cog):
             description=f"**{membre}** a été averti par la Marine.",
             color=config.COLOR_MARINE,
         )
-        embed.add_field(name="Raison", value=raison, inline=False)
+        embed.add_field(name="Raison", value=raison[:1024], inline=False)
         embed.add_field(name="N° d'avertissement", value=f"#{warning_id}", inline=True)
         embed.add_field(name="Total pour ce membre", value=str(total), inline=True)
         embed.set_footer(text=f"Ordre exécuté par {interaction.user.display_name}")
-        await interaction.response.send_message(embed=embed)
-
-        try:
-            dm_embed = discord.Embed(
-                title="⚠️ Tu as reçu un avertissement",
-                description=f"Tu as été averti sur **{interaction.guild.name}**.",
-                color=config.COLOR_ERROR,
-            )
-            dm_embed.add_field(name="Raison", value=raison, inline=False)
-            dm_embed.set_footer(text=f"Total d'avertissements sur ce serveur : {total}")
-            await membre.send(embed=dm_embed)
-        except discord.Forbidden:
-            pass  # MPs fermés, on ignore silencieusement
+        await interaction.edit_original_response(embed=embed)
 
     # ------------------------------------------------------------------
     # /warnings
@@ -519,7 +500,7 @@ class Moderation(commands.Cog):
         raison: str,
     ):
         seconds = parse_duration(duree)
-        if seconds is None:
+        if not seconds or seconds < 0:
             embed = discord.Embed(
                 title="❌ Format de durée invalide",
                 description=(
@@ -540,27 +521,26 @@ class Moderation(commands.Cog):
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
-        try:
-            await membre.timeout(discord.utils.utcnow() + timedelta(seconds=seconds), reason=raison)
-        except discord.Forbidden:
-            embed = discord.Embed(
-                title="❌ Permission refusée",
-                description="Je n'ai pas la permission de mettre ce membre en sourdine.",
-                color=config.COLOR_ERROR,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        notice = await self._prepare_sanction(interaction, membre, "timeout", raison, seconds)
+        if notice is None:
             return
 
-        await self._record_sanction(interaction, membre, "timeout", raison, seconds)
+        try:
+            await membre.timeout(discord.utils.utcnow() + timedelta(seconds=seconds), reason=raison[:512])
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Discord n’a pas confirmé la sanction. Vérifie le journal d’audit.")
+            return
+
+        await record_sanction(self.bot, interaction.guild, membre, "timeout", interaction.user, raison, seconds, notice=notice)
 
         embed = discord.Embed(
             title="🔇 Mis aux fers de la Marine",
             description=f"**{membre}** est réduit au silence pendant **{format_duration(seconds)}**.",
             color=config.COLOR_MARINE,
         )
-        embed.add_field(name="Raison", value=raison, inline=False)
+        embed.add_field(name="Raison", value=raison[:1024], inline=False)
         embed.set_footer(text=f"Ordre exécuté par {interaction.user.display_name}")
-        await interaction.response.send_message(embed=embed)
+        await interaction.edit_original_response(embed=embed)
 
     @app_commands.command(name="timeout", description="[Marine] Met un membre en sourdine temporairement.")
     @app_commands.describe(

@@ -17,6 +17,7 @@ from discord.ext import commands
 
 import config
 import database as db
+from utils.sanctions import notify_sanction, record_sanction
 from cogs.web_panel import CSS, esc
 
 
@@ -354,13 +355,29 @@ class OwnerPanel(commands.Cog):
             return False
         if guild.me is None or not guild.me.guild_permissions.ban_members:
             return False
+        member = guild.get_member(user_id)
+        if member is None and not guild.chunked:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                logger.warning("Membre %s absent du cache de %s, vérification Discord indisponible.", user_id, guild.id)
+        target = member or discord.Object(id=user_id)
         try:
-            await guild.ban(
-                discord.Object(id=user_id),
-                reason=f"Blacklist globale Le Fleau : {reason}"[:512],
-                delete_message_seconds=0,
-            )
-            return True
+            if member is None:
+                # La synchronisation au redémarrage ne doit pas répéter une sanction existante.
+                try:
+                    await guild.fetch_ban(target)
+                except discord.NotFound:
+                    pass
+                else:
+                    return True
+            if member and (member.id == guild.owner_id or member.top_role >= guild.me.top_role):
+                return False
+            notice = (await notify_sanction(guild, member, "blacklist", reason) if member
+                      else "Aucun membre joignable sur ce serveur")
+            await guild.ban(target, reason=f"Blacklist globale Le Fleau : {reason}"[:512], delete_message_seconds=0)
         except (discord.Forbidden, discord.NotFound, discord.HTTPException):
             logger.exception(
                 "Impossible d'appliquer la blacklist de %s sur %s (%s).",
@@ -369,6 +386,11 @@ class OwnerPanel(commands.Cog):
                 guild.id,
             )
             return False
+
+        entry = await db.get_global_blacklist_entry(user_id)
+        actor = discord.Object(id=entry["added_by"]) if entry and entry["added_by"] else None
+        await record_sanction(self.bot, guild, target, "blacklist", actor, reason, notice=notice)
+        return True
 
     async def _ban_user_everywhere(self, user_id: int, reason: str) -> tuple[int, int]:
         """Applique un ID blacklisté à tous les serveurs actuels du bot."""

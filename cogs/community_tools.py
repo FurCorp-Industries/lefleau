@@ -11,6 +11,7 @@ from discord.ext import commands, tasks
 
 import config
 import database as db
+from utils.sanctions import LABELS, notify_sanction, record_sanction
 from utils.helpers import parse_duration, format_duration
 
 
@@ -785,15 +786,19 @@ class CommunityTools(commands.Cog):
             age = (discord.utils.utcnow() - target.created_at).total_seconds()
             if age >= settings["min_account_age_seconds"]:
                 continue
+            if not member.guild.me.guild_permissions.ban_members or target.top_role >= member.guild.me.top_role or target.id == member.guild.owner_id:
+                continue
+            reason = "Anti-raid : arrivée massive de comptes récents"
+            notice = await notify_sanction(member.guild, target, "antiraid", reason)
             try:
-                await member.guild.ban(target, reason="Anti-raid : arrivée massive de comptes récents")
+                await member.guild.ban(target, reason=reason)
                 banned.append(f"{target} (`{target.id}`)")
-                await self.record_sanction(
-                    member.guild, target, "antiraid", None,
-                    "Arrivée massive de comptes récents détectée par l'anti-raid",
+                await record_sanction(
+                    self.bot, member.guild, target, "antiraid", None,
+                    reason, notice=notice,
                 )
-            except discord.Forbidden:
-                pass
+            except discord.HTTPException:
+                continue
         log_channel = member.guild.get_channel(settings["log_channel_id"]) if settings["log_channel_id"] else None
         if log_channel:
             embed = discord.Embed(title="🚨 Raid détecté", color=config.COLOR_ERROR,
@@ -803,38 +808,28 @@ class CommunityTools(commands.Cog):
                 embed.add_field(name="Comptes sanctionnés", value="\n".join(banned)[:1024], inline=False)
             await log_channel.send(embed=embed)
 
-    async def record_sanction(self, guild: discord.Guild, member: discord.abc.User,
-                              sanction_type: str, moderator: discord.abc.User | None,
-                              reason: str, duration_seconds: int | None = None):
-        """Enregistre une sanction et l'envoie au salon central configuré, sans la reproduire ailleurs."""
-        record_id = await db.add_sanction_record(
-            guild.id, member.id, str(member), getattr(member, "display_name", member.name),
-            sanction_type, moderator.id if moderator else None, str(moderator) if moderator else None,
-            reason, duration_seconds,
-        )
-        settings = await db.get_sanction_log(guild.id)
-        if not settings:
-            return record_id
-        destination_guild = self.bot.get_guild(settings["destination_guild_id"])
-        channel = destination_guild.get_channel(settings["destination_channel_id"]) if destination_guild else None
-        if channel is None:
-            return record_id
-        labels = {"ban": "🔨 Bannissement", "warn": "⚠️ Avertissement",
-                  "timeout": "🔇 Timeout", "kick": "👢 Expulsion", "antiraid": "🚨 Anti-raid"}
-        embed = discord.Embed(title=labels.get(sanction_type, f"⚖️ {sanction_type}"),
-                              color=config.COLOR_ERROR, timestamp=discord.utils.utcnow())
-        embed.add_field(name="Membre", value=f"{member} (`{member.id}`)", inline=False)
-        embed.add_field(name="Serveur d'origine", value=f"{guild.name} (`{guild.id}`)", inline=False)
-        embed.add_field(name="Modérateur", value=str(moderator) if moderator else "Automatique", inline=True)
-        if duration_seconds:
-            embed.add_field(name="Durée", value=format_duration(duration_seconds), inline=True)
-        embed.add_field(name="Raison", value=reason[:1024], inline=False)
-        embed.set_footer(text=f"Sanction #{record_id}")
-        try:
-            await channel.send(embed=embed)
-        except discord.HTTPException:
-            pass
-        return record_id
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
+        # Les décisions du bot sont déjà consignées après leur application.
+        if self.bot.user and entry.user_id == self.bot.user.id:
+            return
+        duration = None
+        if entry.action == discord.AuditLogAction.member_update:
+            until = getattr(entry.after, "timed_out_until", None)
+            if until is None or until <= entry.created_at:
+                return
+            duration = max(1, round((until - entry.created_at).total_seconds()))
+            kind = "timeout"
+        elif entry.action in (discord.AuditLogAction.kick, discord.AuditLogAction.ban):
+            kind = entry.action.name
+        else:
+            return
+        if entry.target is None:
+            return
+        moderator = entry.user or (discord.Object(id=entry.user_id) if entry.user_id else None)
+        await record_sanction(self.bot, entry.guild, entry.target, kind, moderator,
+                              entry.reason or "Aucune raison fournie", duration,
+                              notice="Décision prise directement sur Discord")
 
     @app_commands.command(name="sanctions-log-config", description="[Admin] Configure le salon central recevant les sanctions.")
     @app_commands.describe(active="Active ou désactive les logs", serveur_destination="ID du serveur du salon",
@@ -925,14 +920,12 @@ class CommunityTools(commands.Cog):
                          f"(`{source_id}`) • {len(records)} résultat(s) affiché(s)"),
             color=config.COLOR_MARINE,
         )
-        labels = {"ban": "🔨 Ban", "warn": "⚠️ Warn", "timeout": "🔇 Timeout",
-                  "kick": "👢 Kick", "antiraid": "🚨 Anti-raid"}
         for record in records[:25]:
             guild = self.bot.get_guild(record["guild_id"])
             guild_name = guild.name if guild else str(record["guild_id"])
             duration = f" • {format_duration(record['duration_seconds'])}" if record["duration_seconds"] else ""
             embed.add_field(
-                name=f"#{record['id']} • {labels.get(record['sanction_type'], record['sanction_type'])}",
+                name=f"#{record['id']} • {LABELS.get(record['sanction_type'], record['sanction_type'])}",
                 value=(f"**Serveur :** {guild_name}{duration}\n**Raison :** {record['reason'][:500]}\n"
                        f"**Date :** {record['created_at'][:16].replace('T', ' ')} UTC\n"
                        f"**Par :** {record['moderator_name'] or 'Automatique'}"),

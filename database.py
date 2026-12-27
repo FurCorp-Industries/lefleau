@@ -14,7 +14,7 @@ import aiosqlite
 from datetime import datetime, timezone
 
 import config
-from utils.level_curve import MAX_XP, advance, level_from_xp, progress_at_import
+from utils.level_curve import MAX_XP, THRESHOLDS, advance, level_from_xp, progress_at_import
 
 # --- Requêtes de création des tables ---
 
@@ -3114,6 +3114,38 @@ async def grant_message_xp(
         )
         await conn.commit()
         return {"xp": new_xp, "level": new_level, "leveled_up": new_level > old_level}
+
+
+async def remove_level_xp(guild_id: int, user_id: int, amount: int) -> tuple[int, int, int]:
+    """Débite l'XP disponible et recule depuis le niveau réel, y compris après un import."""
+    if amount <= 0:
+        raise ValueError("Le montant doit être positif.")
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        row = await (await conn.execute(
+            "SELECT xp, level, xp_in_level FROM ryukai_xp WHERE guild_id=? AND user_id=?", (guild_id, user_id)
+        )).fetchone()
+        if row is None:
+            return 0, 0, 0
+        total, level, progress = row
+        removed = min(amount, total)
+        if removed == 0:
+            return 0, total, level
+        total -= removed
+        progress -= removed
+        if total == 0:
+            level = progress = 0
+        while progress < 0 and level > 0:
+            cost = THRESHOLDS[level] - THRESHOLDS[level - 1] if level < len(THRESHOLDS) else MAX_XP
+            progress += min(cost, MAX_XP)
+            level -= 1
+        await conn.execute(
+            "UPDATE ryukai_xp SET xp=?, level=?, xp_in_level=?, "
+            "xp_hundredths=CASE WHEN ?=0 THEN 0 ELSE xp_hundredths END WHERE guild_id=? AND user_id=?",
+            (total, level, max(0, progress), total, guild_id, user_id),
+        )
+        await conn.commit()
+        return removed, total, level
 
 
 async def get_leveling_leaderboard(guild_id: int, limit: int = 10) -> list[dict]:

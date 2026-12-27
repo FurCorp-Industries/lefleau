@@ -80,6 +80,7 @@ STATE_COOKIE = "onepiece_panel_oauth_state"
 LOG_CATEGORIES = {
     "messages": "Messages",
     "membres": "Membres",
+    "sanctions": "Sanctions de modération",
     "salons": "Salons",
     "roles": "Rôles",
     "vocal": "Vocal",

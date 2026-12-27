@@ -22,6 +22,7 @@ import config
 import database as db
 
 LOG_CATEGORY_CHOICES = [
+    app_commands.Choice(name="Sanctions de modération", value="sanctions"),
     app_commands.Choice(name="Messages (suppressions / modifications)", value="messages"),
     app_commands.Choice(name="Membres (arrivées / départs / bans / rôles / pseudo)", value="membres"),
     app_commands.Choice(name="Salons (création / suppression / modification)", value="salons"),

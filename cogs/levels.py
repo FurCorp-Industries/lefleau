@@ -136,6 +136,18 @@ class Levels(commands.Cog):
         )
         await interaction.response.send_message(embed=discord.Embed(title="RYUKAI // LEVEL SYSTEM", description=text, color=RYUKAI_RED), ephemeral=True)
 
+    @levels.command(name="retirer-xp", description="[Admin] Retire de l’expérience à un membre du serveur.")
+    @app_commands.describe(membre="Membre concerné", montant="Nombre de points d’XP à retirer")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def retirer_xp(self, interaction: discord.Interaction, membre: discord.Member,
+                         montant: app_commands.Range[int, 1, 9007199254740991]):
+        await interaction.response.defer(ephemeral=True)
+        removed, total, level = await db.remove_level_xp(interaction.guild_id, membre.id, montant)
+        await interaction.edit_original_response(
+            content=f"{membre.mention} · **{removed} XP** retirés · **{total} XP** restants · niveau **{level}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @levels.command(name="boost-role", description="[Admin] Configure le bonus d’XP par message d’un rôle.")
     @app_commands.describe(role="Rôle concerné", pourcentage="Bonus de 1 à 1000 %. Mets 0 pour le retirer.")
     @app_commands.checks.has_permissions(manage_guild=True)
