@@ -120,3 +120,32 @@ async def ticket_opened(message_id, user_id, channel_id):
                            "AND user_id=? AND state='opening'", (channel_id, message_id, user_id))
         await conn.execute("UPDATE giveaways SET claim_dirty=1 WHERE message_id=?", (message_id,))
         await conn.commit()
+
+
+async def due_winner_dms(now):
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        return await (await conn.execute(
+            "SELECT c.user_id,c.deadline,g.guild_id,g.channel_id,g.message_id,g.prize "
+            "FROM giveaway_claims c JOIN giveaways g USING(message_id) "
+            "WHERE c.state='pending' AND c.dm_retry_at<=? AND c.deadline>? "
+            "ORDER BY c.deadline,c.message_id,c.user_id LIMIT 10", (now, now)
+        )).fetchall()
+
+
+async def begin_winner_dm(message_id, user_id, now):
+    """Réserve un envoi actif. Un envoi interrompu sera repris après le délai."""
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        cursor = await conn.execute(
+            "UPDATE giveaway_claims SET dm_retry_at=? WHERE message_id=? AND user_id=? "
+            "AND state='pending' AND dm_retry_at<=? AND deadline>?",
+            (now + 30, message_id, user_id, now, now))
+        await conn.commit()
+        return cursor.rowcount == 1
+
+
+async def finish_winner_dm(message_id, user_id):
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        await conn.execute("UPDATE giveaway_claims SET dm_retry_at=NULL WHERE message_id=? AND user_id=?",
+                           (message_id, user_id))
+        await conn.commit()

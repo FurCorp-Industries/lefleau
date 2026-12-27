@@ -1,9 +1,12 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from weakref import WeakValueDictionary
+
+import discord
 
 import config
 import database as db
@@ -54,6 +57,7 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
         await claims.published(7, 2**40)
         await claims.configure(1, "lots", 60)
         cog = CommunityTools.__new__(CommunityTools)
+        cog.winner_dm_ready = asyncio.Event()
         cog.claim_locks = WeakValueDictionary()
         cog.bot = MagicMock()
         tickets = cog.bot.get_cog.return_value
@@ -80,6 +84,7 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
         for uid in (12, 13, 14):
             await db.enter_giveaway(7, uid)
         cog = CommunityTools.__new__(CommunityTools)
+        cog.winner_dm_ready = asyncio.Event()
         cog.bot = MagicMock()
         guild = cog.bot.get_guild.return_value
         guild.chunked = True
@@ -99,3 +104,79 @@ class ClaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(message.edit.await_args.kwargs["view"].is_persistent())
         self.assertIn("Condition libre", [f.value for f in message.edit.await_args.kwargs["embed"].fields])
         self.assertFalse(await db.enter_giveaway(7, 99))
+
+    async def test_winner_dms_initial_manual_and_automatic_reroll(self):
+        members = {uid: MagicMock(id=uid, send=AsyncMock()) for uid in range(10, 14)}
+        for uid in members:
+            await db.enter_giveaway(7, uid)
+        cog = CommunityTools.__new__(CommunityTools)
+        cog.bot = MagicMock()
+        cog.winner_dm_ready = asyncio.Event()
+        cog.bot.get_user.side_effect = members.get
+        guild = cog.bot.get_guild.return_value
+        guild.chunked = True
+        guild.get_member.side_effect = members.get
+        channel = guild.get_channel.return_value
+        channel.send = AsyncMock()
+        channel.fetch_message = AsyncMock(return_value=MagicMock(edit=AsyncMock(), jump_url="https://discord.com/channels/1/2/7"))
+
+        async def service(now, **options):
+            with patch.object(time, "time", return_value=now):
+                await cog.service_claims(await db.get_giveaway(7), **options)
+                self.assertTrue(cog.winner_dm_ready.is_set())
+                await cog.winner_dm_worker.coro(cog)
+                self.assertEqual(await claims.due_winner_dms(now), [])
+                return {r["user_id"]: r for r in await claims.current(7)}
+
+        first = await service(100, initial=True)
+        for uid in first:
+            sent = members[uid].send.await_args.kwargs
+            self.assertEqual(sent["embed"].fields[0].value, "Lot")
+            self.assertIn("<t:160:R>", sent["embed"].fields[1].value)
+            self.assertEqual(sent["view"].children[0].url, "https://discord.com/channels/1/2/7")
+        kept = next(iter(first))
+        with patch.object(time, "time", return_value=110):
+            await claims.reserve(7, kept)
+            await claims.ticket_opened(7, kept, 99)
+        manual = await service(115, manual=1)
+        manual_uid, = set(manual) - set(first)
+        self.assertIn("<t:175:R>", members[manual_uid].send.await_args.kwargs["embed"].fields[1].value)
+        auto = await service(176)
+        auto_uid, = set(auto) - set(manual)
+        self.assertIn("<t:236:R>", members[auto_uid].send.await_args.kwargs["embed"].fields[1].value)
+        for member in members.values():
+            member.send.assert_awaited_once()
+
+    async def test_blocked_dm_and_retry_through_restart(self):
+        await claims.draw(7, [10, 11], initial=True)
+        await claims.published(7, 1000)
+        cog = CommunityTools.__new__(CommunityTools)
+        cog.bot = MagicMock()
+        denied = discord.Forbidden(MagicMock(status=403), "MP fermés")
+        recipients = {10: MagicMock(id=10, send=AsyncMock(side_effect=denied)),
+                      11: MagicMock(id=11, send=AsyncMock(side_effect=[OSError(), None]))}
+        cog.bot.get_user.side_effect = recipients.get
+        with patch.object(time, "time", return_value=100):
+            for row in await claims.due_winner_dms(100):
+                await cog.deliver_claim_dm(row)
+        await db.init_db()
+        self.assertFalse(await claims.due_winner_dms(110))
+        retry, = await claims.due_winner_dms(131)
+        self.assertEqual(retry["user_id"], 11)
+        with patch.object(time, "time", return_value=131):
+            await cog.deliver_claim_dm(retry)
+        self.assertFalse(await claims.due_winner_dms(132))
+        self.assertTrue(all(r["state"] == "pending" for r in await claims.current(7)))
+        self.assertEqual(recipients[11].send.await_args_list[0].kwargs["nonce"],
+                         recipients[11].send.await_args_list[1].kwargs["nonce"])
+
+    async def test_classic_winner_gets_link_without_claim_deadline(self):
+        guild = MagicMock()
+        winner = guild.get_member.return_value
+        winner.send = AsyncMock()
+        cog = CommunityTools.__new__(CommunityTools)
+        await cog.notify_classic_winners(guild, self.data, [10])
+        sent = winner.send.await_args.kwargs
+        self.assertEqual(sent["embed"].fields[0].value, "Lot")
+        self.assertEqual(len(sent["embed"].fields), 1)
+        self.assertEqual(sent["view"].children[0].url, "https://discord.com/channels/1/2/7")

@@ -1,8 +1,10 @@
 """Giveaways persistants, protection anti-raid et transfert contrôlé de sanctions."""
 
 import math
+import sqlite3
 import logging
 import time
+import uuid
 from weakref import WeakValueDictionary
 
 import random
@@ -197,6 +199,10 @@ class CommunityTools(commands.Cog):
         self.claim_locks = WeakValueDictionary()
         self.bot.add_view(GiveawayClaimView(self))
         self.bot.add_view(GiveawayView())
+        self.winner_dm_ready = asyncio.Event()
+        self.winner_dm_ready.set()
+        self.winner_dm_worker.add_exception_type(sqlite3.OperationalError)
+        self.winner_dm_worker.start()
         self.giveaway_watcher.start()
 
     async def cog_load(self):
@@ -208,6 +214,7 @@ class CommunityTools(commands.Cog):
             )
 
     async def cog_unload(self):
+        self.winner_dm_worker.cancel()
         self.giveaway_watcher.cancel()
 
     @staticmethod
@@ -835,7 +842,72 @@ class CommunityTools(commands.Cog):
                                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         actual_deadline = math.ceil(time.time()) + giveaway["claim_seconds"] if fresh else deadline
         await claims.published(mid, actual_deadline, refresh=bool(fresh) and actual_deadline != deadline)
+        if fresh:
+            self.winner_dm_ready.set()
         return changed
+
+    @tasks.loop(seconds=0)
+    async def winner_dm_worker(self):
+        # Indépendant du verrou du giveaway : les gagnants peuvent réclamer
+        # leur lot même si Discord ralentit les envois privés.
+        try:
+            await asyncio.wait_for(self.winner_dm_ready.wait(), timeout=15)
+        except asyncio.TimeoutError:
+            pass
+        self.winner_dm_ready.clear()
+        while batch := await claims.due_winner_dms(int(time.time())):
+            await asyncio.gather(*(self.deliver_claim_dm(row) for row in batch))
+
+    @winner_dm_worker.before_loop
+    async def before_winner_dm_worker(self):
+        await self.bot.wait_until_ready()
+
+    async def deliver_claim_dm(self, row):
+        mid, uid = row["message_id"], row["user_id"]
+        try:
+            user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+            # Revérifier la place après la résolution du destinataire : elle peut
+            # avoir été réclamée ou réattribuée entre-temps.
+            if not await claims.begin_winner_dm(mid, uid, int(time.time())):
+                return
+            if time.time() < row["deadline"]:
+                await self.send_winner_dm(user, row, deadline=row["deadline"])
+        except (discord.Forbidden, discord.NotFound):
+            pass  # MP fermés ou compte supprimé : l'annonce publique reste disponible.
+        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+            # La résolution du destinataire peut échouer avant la réservation.
+            await claims.begin_winner_dm(mid, uid, int(time.time()))
+            logging.getLogger(__name__).warning("MP giveaway %s à %s : nouvelle tentative prévue", mid, uid)
+            return
+        await claims.finish_winner_dm(mid, uid)
+
+    @staticmethod
+    async def send_winner_dm(user, giveaway, *, deadline=None):
+        mid = giveaway["message_id"]
+        url = f"https://discord.com/channels/{giveaway['guild_id']}/{giveaway['channel_id']}/{mid}"
+        embed = discord.Embed(title="🎁 Tu as gagné un giveaway !", color=discord.Color.gold())
+        embed.add_field(name="Ton lot", value=giveaway["prize"], inline=False)
+        view = discord.ui.View()
+        nonce = None
+        if deadline is not None:
+            embed.add_field(name="Fin de la réclamation", value=f"<t:{deadline}:R> · <t:{deadline}:F>", inline=False)
+            embed.set_footer(text="Ouvre le tirage, puis appuie sur « Réclamer mon lot ».")
+            label = "Accéder au bouton de réclamation"
+            nonce = uuid.uuid5(uuid.NAMESPACE_URL, f"{url}/winner/{user.id}").hex[:24]
+        else:
+            embed.set_footer(text="Ce tirage ne nécessite pas de réclamation.")
+            label = "Voir le tirage"
+        view.add_item(discord.ui.Button(label=label, url=url))
+        await user.send(embed=embed, view=view, nonce=nonce, allowed_mentions=discord.AllowedMentions.none())
+
+    async def notify_classic_winners(self, guild, giveaway, winners):
+        for uid in winners:
+            member = guild.get_member(uid)
+            if member:
+                try:
+                    await self.send_winner_dm(member, giveaway)
+                except (discord.HTTPException, OSError, asyncio.TimeoutError):
+                    logging.getLogger(__name__).info("MP giveaway %s indisponible pour %s", giveaway["message_id"], uid)
 
     @giveaway_watcher.before_loop
     async def before_giveaway_watcher(self):
@@ -869,6 +941,8 @@ class CommunityTools(commands.Cog):
             await channel.send(announcement)
         except discord.HTTPException:
             pass
+
+        await self.notify_classic_winners(guild, giveaway, winners)
 
     @giveaways.command(name="end", description="[Admin] Termine immédiatement un giveaway.")
     @app_commands.describe(message_id="ID du message du giveaway")
@@ -915,6 +989,7 @@ class CommunityTools(commands.Cog):
         await interaction.response.send_message(
             f"🔁 Nouveau tirage pour **{giveaway['prize']}** : {mentions}"
         )
+        await self.notify_classic_winners(interaction.guild, giveaway, winners)
 
     @app_commands.command(name="antiraid-config", description="[Admin] Configure la protection contre les raids de comptes récents.")
     @app_commands.describe(active="Active ou désactive", seuil="Arrivées déclenchant l'alerte",

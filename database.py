@@ -742,6 +742,10 @@ async def init_db():
         await db.execute("CREATE TABLE IF NOT EXISTS giveaway_claims (message_id INTEGER NOT NULL, "
                          "user_id INTEGER NOT NULL, state TEXT NOT NULL, deadline INTEGER, ticket_id INTEGER, "
                          "PRIMARY KEY(message_id,user_id))")
+        if not await _column_exists(db, "giveaway_claims", "dm_retry_at"):
+            await db.execute("ALTER TABLE giveaway_claims ADD COLUMN dm_retry_at INTEGER DEFAULT 0")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_claim_dm_due ON giveaway_claims(dm_retry_at,deadline) "
+                         "WHERE state='pending' AND dm_retry_at IS NOT NULL")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_due ON giveaway_claims(state,deadline,message_id)")
         for table in ("giveaways", "giveaway_proposals"):
             for column, definition in (("conditions_text", "TEXT NOT NULL DEFAULT ''"),

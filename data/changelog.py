@@ -10,6 +10,13 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.10",
+        "date": "27 décembre 2026",
+        "changes": [
+            "Les gagnants reçoivent leur lot en MP, y compris après un nouveau tirage. Pour les lots à réclamer, le MP indique le temps restant et ouvre le message du bouton.",
+        ],
+    },
+    {
         "version": "3.2.9",
         "date": "27 décembre 2026",
         "changes": [
