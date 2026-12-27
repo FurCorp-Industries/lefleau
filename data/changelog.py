@@ -10,6 +10,13 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.11",
+        "date": "27 décembre 2026",
+        "changes": [
+            "Le bouton Participer affiche le nombre d’inscrits. Le rôle requis figure dans les conditions et est vérifié à l’inscription et au tirage.",
+        ],
+    },
+    {
         "version": "3.2.10",
         "date": "27 décembre 2026",
         "changes": [

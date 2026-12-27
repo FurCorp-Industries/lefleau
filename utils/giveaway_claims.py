@@ -39,9 +39,25 @@ async def resolve_delay(guild_id, override):
     return duration(override) if override else setup["seconds"]
 
 
-def add_fields(embed, conditions, seconds):
+def add_fields(embed, conditions, seconds, *, required_role_id=None, bypass_role_id=None,
+               account_age=0, membership=0):
+    rules = []
+    if required_role_id:
+        rules.append(f"Rôle requis : <@&{required_role_id}>")
+    if account_age:
+        rules.append(f"Âge minimal du compte : {format_duration(account_age)}")
+    if membership:
+        rules.append(f"Ancienneté minimale : {format_duration(membership)}")
+    if bypass_role_id:
+        rules.append(f"Rôle dispensé des conditions automatiques : <@&{bypass_role_id}>")
     if conditions:
-        embed.add_field(name="Conditions de participation", value=conditions, inline=False)
+        rules.append(conditions)
+    value = "\n".join(rules)
+    if 0 < len(value) <= 1024:
+        embed.add_field(name="Conditions de participation", value=value, inline=False)
+    elif len(value) > 1024:
+        embed.add_field(name="Conditions de participation", value="\n".join(rules[:-1]), inline=False)
+        embed.add_field(name="Conditions complémentaires", value=conditions, inline=False)
     if seconds:
         embed.add_field(name="Délai pour réclamer le lot", value=format_duration(seconds), inline=False)
 

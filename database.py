@@ -752,6 +752,9 @@ async def init_db():
                                        ("claim_seconds", "INTEGER NOT NULL DEFAULT 0")):
                 if not await _column_exists(db, table, column):
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        if not await _column_exists(db, "giveaways", "entry_count_dirty"):
+            await db.execute("ALTER TABLE giveaways ADD COLUMN entry_count_dirty INTEGER NOT NULL DEFAULT 0")
+            await db.execute("UPDATE giveaways SET entry_count_dirty=1 WHERE ended=0")
         if not await _column_exists(db, "giveaways", "claim_dirty"):
             await db.execute("ALTER TABLE giveaways ADD COLUMN claim_dirty INTEGER NOT NULL DEFAULT 0")
         if not await _column_exists(db, "giveaway_proposals", "status_message_id"):
@@ -2202,8 +2205,29 @@ async def enter_giveaway(message_id: int, user_id: int) -> bool:
             "SELECT message_id, ?, ? FROM giveaways WHERE message_id=? AND ended=0",
             (user_id, _now_iso(), message_id),
         )
+        added = cursor.rowcount > 0
+        if added:
+            await db.execute("UPDATE giveaways SET entry_count_dirty=1 WHERE message_id=?", (message_id,))
         await db.commit()
-        return cursor.rowcount > 0
+        return added
+
+
+async def pending_entry_count(message_id: int) -> int | None:
+    async with aiosqlite.connect(config.DATABASE_PATH) as db:
+        row = await (await db.execute(
+            "SELECT (SELECT COUNT(*) FROM giveaway_entries WHERE message_id=g.message_id) "
+            "FROM giveaways g WHERE g.message_id=? AND ended=0 AND entry_count_dirty=1", (message_id,)
+        )).fetchone()
+        return row[0] if row else None
+
+
+async def entry_count_published(message_id: int, count: int):
+    async with aiosqlite.connect(config.DATABASE_PATH) as db:
+        # Une nouvelle inscription pendant la requête Discord doit rester à publier.
+        await db.execute("UPDATE giveaways SET entry_count_dirty=0 WHERE message_id=? AND ended=0 "
+                         "AND (SELECT COUNT(*) FROM giveaway_entries WHERE message_id=?)=?",
+                         (message_id, message_id, count))
+        await db.commit()
 
 
 async def get_giveaway_entries(message_id: int) -> list[int]:

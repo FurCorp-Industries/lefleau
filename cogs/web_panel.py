@@ -559,11 +559,11 @@ class WebPanel(commands.Cog):
 
         <section class="card"><h2>Créer un giveaway</h2><form method="post" action="{PREFIX}/guild/{guild.id}/giveaway"><input type="hidden" name="csrf" value="{csrf}">
         <label>Conditions de participation</label><textarea name="conditions" maxlength="1000"></textarea>
+        <div class="row"><div><label>Rôle requis</label>{self._select("required_role", roles)}</div><div><label>Rôle de bypass</label>{self._select("bypass_role", roles)}</div></div>
         <label>Délai pour réclamer le lot</label><input name="claim_delay" placeholder="Par défaut : délai du serveur">
         <label>Lot</label><input name="prize" maxlength="200" required><div class="row"><div><label>Durée</label><input name="duration" value="1d" required></div>
         <div><label>Gagnants</label><input type="number" name="winners" min="1" max="20" value="1"></div></div>
         <label>Salon</label>{self._select("channel", text_channels, None, False)}
-        <div class="row"><div><label>Rôle requis</label>{self._select("required_role", roles)}</div><div><label>Rôle de bypass</label>{self._select("bypass_role", roles)}</div></div>
         <div class="row"><div><label>Âge du compte</label><input name="account_age" value="0"></div><div><label>Ancienneté serveur</label><input name="membership" value="0"></div></div>
         <button class="btn">Publier le giveaway</button></form></section>
 
@@ -1099,6 +1099,8 @@ class WebPanel(commands.Cog):
         winners = int(form.get("winners", 1))
         channel = guild.get_channel(int(form.get("channel", 0)))
         required = guild.get_role(int(form["required_role"])) if form.get("required_role", "").isdigit() else None
+        if form.get("required_role", "").isdigit() and required is None:
+            raise web.HTTPBadRequest(text="Le rôle requis n’existe plus. Choisis un rôle disponible.")
         bypass = guild.get_role(int(form["bypass_role"])) if form.get("bypass_role", "").isdigit() else None
         prize = form.get("prize", "").strip()
         if not prize or not seconds or account_age is None or membership is None or not 1 <= winners <= 20 or not isinstance(channel, discord.TextChannel):
@@ -1111,16 +1113,11 @@ class WebPanel(commands.Cog):
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         ends_at = datetime.now(timezone.utc).timestamp() + seconds
-        conditions = []
-        if required: conditions.append(f"Rôle requis : {required.mention}")
-        if account_age: conditions.append(f"Âge minimal du compte : {format_duration(account_age)}")
-        if membership: conditions.append(f"Présence minimale : {format_duration(membership)}")
-        if bypass: conditions.append(f"Contournement : {bypass.mention}")
         embed = discord.Embed(title="🎉 GIVEAWAY", description=f"## {prize[:200]}", color=config.COLOR_SUCCESS)
         embed.add_field(name="Fin", value=f"<t:{int(ends_at)}:R>", inline=True)
         embed.add_field(name="Gagnant(s)", value=str(winners), inline=True)
-        embed.add_field(name="Conditions", value="\n".join(conditions) if conditions else "Aucune", inline=False)
-        claims.add_fields(embed, rules, claim_seconds)
+        claims.add_fields(embed, rules, claim_seconds, required_role_id=required.id if required else None,
+                          bypass_role_id=bypass.id if bypass else None, account_age=account_age, membership=membership)
         organizer_name = member.display_name if member else session["name"]
         embed.set_footer(text=f"Organisé depuis le panel par {organizer_name}")
         message = await channel.send(embed=embed, view=GiveawayView())
