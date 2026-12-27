@@ -820,7 +820,15 @@ class Tickets(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
+        ticket_channel = await self.open_category_ticket(guild, user, cat_config)
+        warning = "" if ticket_channel.category else "\n⚠️ La catégorie Discord configurée est introuvable, le salon a été créé hors catégorie."
+        await interaction.followup.send(f"✅ Ton ticket a été créé : {ticket_channel.mention}{warning}", ephemeral=True)
+
+    async def open_category_ticket(self, guild, user, cat_config, *, claim_key=None, prize=None):
+        category_name = cat_config["name"]
         discord_category = guild.get_channel(cat_config["discord_category_id"])
+        if claim_key and not isinstance(discord_category, discord.CategoryChannel):
+            raise ValueError("La catégorie Discord des tickets de lots est introuvable.")
         configured_roles = _configured_ticket_roles(guild, cat_config)
 
         overwrites = {
@@ -833,15 +841,18 @@ class Tickets(commands.Cog):
 
         channel_name = f"ticket-{_sanitize_channel_name(category_name)}-{_sanitize_channel_name(user.name)}"[:100]
 
-        ticket_channel = await guild.create_text_channel(
-            name=channel_name,
-            category=discord_category if isinstance(discord_category, discord.CategoryChannel) else None,
-            overwrites=overwrites,
-            topic=f"Ticket {cat_config['display_name']} ouvert par {user} ({user.id})",
-            reason=f"Ticket ouvert par {user}",
-        )
-
-        await db.create_ticket(ticket_channel.id, guild.id, user.id, category_name)
+        topic = claim_key or f"Ticket {cat_config['display_name']} ouvert par {user} ({user.id})"
+        ticket_channel = next((c for c in guild.text_channels if c.topic == claim_key and
+                               c.category == discord_category and c.overwrites == overwrites), None) if claim_key else None
+        if ticket_channel and await db.get_ticket_by_channel(ticket_channel.id):
+            return ticket_channel
+        if ticket_channel is None:
+            ticket_channel = await guild.create_text_channel(
+                name=channel_name, category=discord_category if isinstance(discord_category, discord.CategoryChannel) else None,
+                overwrites=overwrites, topic=topic, reason=f"Ticket ouvert pour {user}",
+            )
+        if not claim_key:
+            await db.create_ticket(ticket_channel.id, guild.id, user.id, category_name)
 
         role_mentions = " ".join(configured_role.mention for configured_role in configured_roles)
         opening_embed = discord.Embed(
@@ -849,6 +860,8 @@ class Tickets(commands.Cog):
             description=cat_config["message"],
             color=config.COLOR_MARINE,
         )
+        if prize:
+            opening_embed.add_field(name="🎁 Lot réclamé", value=prize, inline=False)
         await ticket_channel.send(
             content=f"{user.mention} {role_mentions}".strip(),
             embed=opening_embed,
@@ -860,8 +873,9 @@ class Tickets(commands.Cog):
             ),
         )
 
-        warning = "" if discord_category else "\n⚠️ La catégorie Discord configurée est introuvable, le salon a été créé hors catégorie."
-        await interaction.followup.send(f"✅ Ton ticket a été créé : {ticket_channel.mention}{warning}", ephemeral=True)
+        if claim_key:
+            await db.create_ticket(ticket_channel.id, guild.id, user.id, category_name)
+        return ticket_channel
 
     # ------------------------------------------------------------------
     # Transcription + fermeture définitive

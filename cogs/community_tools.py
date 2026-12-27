@@ -1,5 +1,10 @@
 """Giveaways persistants, protection anti-raid et transfert contrôlé de sanctions."""
 
+import math
+import logging
+import time
+from weakref import WeakValueDictionary
+
 import random
 import asyncio
 from collections import defaultdict, deque
@@ -11,6 +16,8 @@ from discord.ext import commands, tasks
 
 import config
 import database as db
+from cogs.tickets import ticket_category_autocomplete
+from utils import giveaway_claims as claims
 from utils.sanctions import LABELS, notify_sanction, record_sanction
 from utils.helpers import parse_duration, format_duration
 
@@ -56,6 +63,7 @@ def build_proposal_status_embed(
             f"Salon : <#{proposal['target_channel_id']}> · "
             f"Durée : {format_duration(proposal['duration_seconds'])} · "
             f"Gagnants : {proposal['winner_count']}"), inline=False)
+    claims.add_fields(embed, proposal.get("conditions_text"), proposal.get("claim_seconds"))
     points = proposal["prize_points"]
     if status == "approved":
         reward = f"**{points} {point_name}** attribués"
@@ -142,6 +150,17 @@ class GiveawayView(discord.ui.View):
         )
 
 
+class GiveawayClaimView(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Réclamer mon lot", emoji="🎁", style=discord.ButtonStyle.success,
+                       custom_id="lefleau:giveaway:claim")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.claim_prize(interaction)
+
+
 class GiveawayProposalReviewView(discord.ui.View):
     """Boutons persistants placés dans le salon de logs des tickets."""
     def __init__(self, cog: "CommunityTools", proposal_id: int):
@@ -175,6 +194,8 @@ class CommunityTools(commands.Cog):
         self.bot = bot
         self.recent_joins: dict[int, deque[tuple[float, discord.Member]]] = defaultdict(deque)
         self._proposal_locks: dict[int, asyncio.Lock] = {}
+        self.claim_locks = WeakValueDictionary()
+        self.bot.add_view(GiveawayClaimView(self))
         self.bot.add_view(GiveawayView())
         self.giveaway_watcher.start()
 
@@ -228,8 +249,28 @@ class CommunityTools(commands.Cog):
                 continue
         return granted
 
+    @giveaways.command(name="claim-config", description="[Admin] Configure les tickets et le délai des lots à réclamer.")
+    @app_commands.describe(categorie="Catégorie de tickets configurée avec /tickets setup", delai="Exemples : 30m, 2h, 1d")
+    @app_commands.autocomplete(categorie=ticket_category_autocomplete)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def claim_config(self, interaction: discord.Interaction, categorie: str, delai: str = "24h"):
+        category = await db.get_ticket_category(interaction.guild_id, categorie)
+        if not category:
+            await interaction.response.send_message("Choisis une catégorie existante de /tickets setup.", ephemeral=True)
+            return
+        try:
+            seconds = claims.duration(delai)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await claims.configure(interaction.guild_id, category["name"], seconds)
+        await interaction.response.send_message(
+            f"Les lots seront réclamés dans les tickets **{category['display_name']}**. "
+            f"Délai par défaut des nouveaux giveaways : **{format_duration(seconds)}**.", ephemeral=True)
+
     @giveaways.command(name="create", description="[Admin] Crée un giveaway.")
     @app_commands.describe(
+        conditions="Conditions écrites affichées aux participants", delai_claim="Délai pour réclamer le lot (ex. 2h)",
         lot="Lot à faire gagner", duree="Durée : 30m, 2h, 3d...", salon="Salon du giveaway",
         gagnants="Nombre de gagnants", role_requis="Rôle obligatoire",
         role_bypass="Rôle qui contourne toutes les conditions",
@@ -243,7 +284,13 @@ class CommunityTools(commands.Cog):
                        gagnants: app_commands.Range[int, 1, 20] = 1,
                        role_requis: discord.Role | None = None,
                        role_bypass: discord.Role | None = None,
-                       age_compte: str = "0", anciennete_serveur: str = "0"):
+                       age_compte: str = "0", anciennete_serveur: str = "0",
+                       conditions: app_commands.Range[str, 1, 1000] | None = None, delai_claim: str | None = None):
+        try:
+            claim_seconds = await claims.resolve_delay(interaction.guild_id, delai_claim)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
         seconds = self._duration(duree, allow_zero=False)
         account_age = self._duration(age_compte)
         membership = self._duration(anciennete_serveur)
@@ -256,20 +303,21 @@ class CommunityTools(commands.Cog):
 
         target = salon or interaction.channel
         ends_at = discord.utils.utcnow().timestamp() + seconds
-        conditions = []
+        filters = []
         if role_requis:
-            conditions.append(f"Rôle requis : {role_requis.mention}")
+            filters.append(f"Rôle requis : {role_requis.mention}")
         if account_age:
-            conditions.append(f"Âge minimal du compte : {format_duration(account_age)}")
+            filters.append(f"Âge minimal du compte : {format_duration(account_age)}")
         if membership:
-            conditions.append(f"Présence minimale : {format_duration(membership)}")
+            filters.append(f"Présence minimale : {format_duration(membership)}")
         if role_bypass:
-            conditions.append(f"Contournement : {role_bypass.mention}")
+            filters.append(f"Contournement : {role_bypass.mention}")
 
         embed = discord.Embed(title="🎉 GIVEAWAY", description=f"## {lot[:200]}", color=config.COLOR_SUCCESS)
         embed.add_field(name="Fin", value=f"<t:{int(ends_at)}:R>", inline=True)
         embed.add_field(name="Gagnant(s)", value=str(gagnants), inline=True)
-        embed.add_field(name="Conditions", value="\n".join(conditions) if conditions else "Aucune", inline=False)
+        embed.add_field(name="Conditions", value="\n".join(filters) if filters else "Aucune", inline=False)
+        claims.add_fields(embed, conditions, claim_seconds)
         embed.set_footer(text=f"Organisé par {interaction.user.display_name}")
         try:
             message = await target.send(embed=embed, view=GiveawayView())
@@ -284,7 +332,7 @@ class CommunityTools(commands.Cog):
             "required_role_id": role_requis.id if role_requis else None,
             "bypass_role_id": role_bypass.id if role_bypass else None,
             "min_account_age_seconds": account_age, "min_membership_seconds": membership,
-            "host_id": interaction.user.id,
+            "host_id": interaction.user.id, "conditions_text": conditions or "", "claim_seconds": claim_seconds,
             "prize_item_id": None, "prize_points": 0,
         })
         await interaction.response.send_message(f"Giveaway créé : {message.jump_url}", ephemeral=True)
@@ -444,6 +492,7 @@ class CommunityTools(commands.Cog):
 
     @giveaways.command(name="propose", description="Propose a complete giveaway from your ticket.")
     @app_commands.describe(
+        conditions="Conditions écrites affichées aux participants", delai_claim="Délai pour réclamer le lot (ex. 2h)",
         prize="Configured prize", duration="Duration: 30m, 2h, 3d",
         channel="Public channel where the giveaway will be published",
         winners="Number of winners (1-20)", required_role="Required role (optional)",
@@ -457,7 +506,8 @@ class CommunityTools(commands.Cog):
                                winners: app_commands.Range[int, 1, 20] = 1,
                                required_role: discord.Role | None = None,
                                bypass_role: discord.Role | None = None,
-                               account_age: str = "0", server_age: str = "0"):
+                               account_age: str = "0", server_age: str = "0",
+                               conditions: app_commands.Range[str, 1, 1000] | None = None, delai_claim: str | None = None):
         if interaction.guild is None or interaction.channel is None:
             await interaction.response.send_message("Cette commande doit être utilisée sur un serveur.", ephemeral=True)
             return
@@ -470,6 +520,11 @@ class CommunityTools(commands.Cog):
             return
         if await db.get_pending_giveaway_proposal_for_ticket(interaction.channel.id):
             await interaction.response.send_message("Une proposition est déjà en attente dans ce ticket.", ephemeral=True)
+            return
+        try:
+            claim_seconds = await claims.resolve_delay(interaction.guild_id, delai_claim)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
             return
         seconds = self._duration(duration, allow_zero=False)
         account_age = self._duration(account_age)
@@ -502,6 +557,7 @@ class CommunityTools(commands.Cog):
             "guild_id": interaction.guild_id, "ticket_channel_id": interaction.channel.id,
             "proposer_id": interaction.user.id, "prize_item_id": item["id"],
             "prize_name": f"{item['emoji']} {item['name']}", "prize_points": item["points"],
+            "conditions_text": conditions or "", "claim_seconds": claim_seconds,
             "duration_seconds": seconds, "target_channel_id": channel.id,
             "winner_count": winners, "required_role_id": required_role.id if required_role else None,
             "bypass_role_id": bypass_role.id if bypass_role else None,
@@ -578,6 +634,7 @@ class CommunityTools(commands.Cog):
                 embed.add_field(name="Fin", value=f"<t:{int(ends_at)}:R>", inline=True)
                 embed.add_field(name="Gagnant(s)", value=str(proposal["winner_count"]), inline=True)
                 embed.add_field(name="Conditions", value="\n".join(conditions) or "Aucune", inline=False)
+                claims.add_fields(embed, proposal["conditions_text"], proposal["claim_seconds"])
                 embed.set_footer(text=f"Organisé par le membre {proposal['proposer_id']}")
                 try:
                     published = await target.send(embed=embed, view=GiveawayView(),
@@ -591,7 +648,8 @@ class CommunityTools(commands.Cog):
                             "bypass_role_id": proposal["bypass_role_id"],
                             "min_account_age_seconds": proposal["min_account_age_seconds"],
                             "min_membership_seconds": proposal["min_membership_seconds"],
-                            "host_id": proposal["proposer_id"],
+                            "host_id": proposal["proposer_id"], "conditions_text": proposal["conditions_text"],
+                            "claim_seconds": proposal["claim_seconds"],
                             "prize_item_id": proposal["prize_item_id"], "prize_points": 0,
                         })
                     if not saved:
@@ -672,15 +730,125 @@ class CommunityTools(commands.Cog):
         now = datetime.now(timezone.utc)
         for giveaway in await db.get_active_giveaways():
             if datetime.fromisoformat(giveaway["ends_at"]) <= now:
-                await self._finish_giveaway(giveaway)
+                try:
+                    await self._finish_giveaway(giveaway)
+                except discord.HTTPException:
+                    logging.getLogger(__name__).exception("Publication du giveaway %s", giveaway["message_id"])
+
+        for message_id in await claims.due_ids(int(time.time())):
+            try:
+                async with self.claim_locks.setdefault(message_id, asyncio.Lock()):
+                    giveaway = await db.get_giveaway(message_id)
+                    await self.service_claims(giveaway)
+            except (discord.HTTPException, ValueError):
+                logging.getLogger(__name__).exception("Suivi de la réclamation du giveaway %s", message_id)
+
+    async def eligible(self, guild, giveaway):
+        if not guild.chunked:
+            await guild.chunk(cache=True)
+        entries = await db.get_giveaway_entries(giveaway["message_id"])
+        return [uid for uid in entries if guild.get_member(uid) is not None]
+
+    async def open_prize_ticket(self, guild, member, giveaway):
+        setup = await claims.settings(guild.id)
+        category = await db.get_ticket_category(guild.id, setup["category"]) if setup else None
+        tickets = self.bot.get_cog("Tickets")
+        if not tickets or not category:
+            raise ValueError("La catégorie de tickets doit être reconfigurée.")
+        mid = giveaway["message_id"]
+        channel = await tickets.open_category_ticket(
+            guild, member, category, claim_key=f"Giveaway {mid} • Gagnant {member.id}",
+            prize=f"{giveaway['prize']}\nhttps://discord.com/channels/{guild.id}/{giveaway['channel_id']}/{mid}")
+        await claims.ticket_opened(mid, member.id, channel.id)
+        return channel
+
+    async def claim_prize(self, interaction):
+        mid = interaction.message.id
+        await interaction.response.defer(ephemeral=True)
+        async with self.claim_locks.setdefault(mid, asyncio.Lock()):
+            giveaway = await db.get_giveaway(mid)
+            if not giveaway or giveaway["guild_id"] != interaction.guild_id:
+                text = "Giveaway introuvable."
+            else:
+                row = await claims.reserve(mid, interaction.user.id)
+                if row and row[0] == "opening":
+                    try:
+                        channel = await self.open_prize_ticket(interaction.guild, interaction.user, giveaway)
+                        text = f"Ton lot est réclamé. Ton ticket : {channel.mention}"
+                    except (ValueError, discord.HTTPException):
+                        text = "Ta réclamation est enregistrée. Le bot réessaiera d’ouvrir ton ticket."
+                        logging.getLogger(__name__).exception("Ouverture du ticket du giveaway %s", mid)
+                elif row and row[0] == "claimed":
+                    text = f"Tu as déjà réclamé ce lot. Ticket : <#{row[1]}>"
+                else:
+                    text = "Tu ne disposes pas d’un lot à réclamer dans le délai de ce tirage."
+        await interaction.edit_original_response(content=text)
+
+    async def service_claims(self, giveaway, *, initial=False, manual=0):
+        guild = self.bot.get_guild(giveaway["guild_id"])
+        if not guild:
+            return False
+        mid = giveaway["message_id"]
+        channel = guild.get_channel(giveaway["channel_id"])
+        if channel is None:
+            return False
+        rows = await claims.current(mid)
+        expired = any(r["state"] == "pending" and r["deadline"] <= time.time() for r in rows)
+        changed = False
+        if initial or manual or expired:
+            changed = await claims.draw(mid, await self.eligible(guild, giveaway), initial=initial, manual=manual)
+            rows = await claims.current(mid)
+        dirty = giveaway["claim_dirty"] or changed
+        for row in rows:
+            if row["state"] == "opening":
+                member = guild.get_member(row["user_id"])
+                if member:
+                    try:
+                        await self.open_prize_ticket(guild, member, giveaway)
+                        dirty = True
+                    except (ValueError, discord.HTTPException):
+                        logging.getLogger(__name__).exception("Ticket du giveaway %s en attente", mid)
+        if not dirty:
+            return changed
+        rows = await claims.current(mid)
+        fresh = [r for r in rows if r["state"] == "new"]
+        message = await channel.fetch_message(mid)
+        deadline = math.ceil(time.time()) + giveaway["claim_seconds"]
+        lines = []
+        for row in rows:
+            if row["state"] in ("new", "pending"):
+                status = f"à réclamer avant <t:{row['deadline'] or deadline}:R>"
+            else:
+                status = "lot réclamé"
+            lines.append(f"<@{row['user_id']}> — {status}")
+        embed = discord.Embed(title="🎉 Tirage du giveaway", description=giveaway["prize"], color=discord.Color.gold())
+        for start in range(0, len(lines), 10):
+            embed.add_field(name="Gagnants", value="\n".join(lines[start:start+10]), inline=False)
+        if len(rows) < giveaway["winner_count"]:
+            embed.add_field(name="Tirage clos pour les places restantes", value="Aucun autre participant éligible.", inline=False)
+        claims.add_fields(embed, giveaway["conditions_text"], giveaway["claim_seconds"])
+        pending = any(r["state"] in ("new", "pending") for r in rows)
+        await message.edit(embed=embed, view=GiveawayClaimView(self) if pending else None)
+        if fresh:
+            mentions = ", ".join(f"<@{r['user_id']}>" for r in fresh)
+            await channel.send(f"🎁 {mentions} — réclamez votre lot sur le message du tirage : {message.jump_url}",
+                               allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+        actual_deadline = math.ceil(time.time()) + giveaway["claim_seconds"] if fresh else deadline
+        await claims.published(mid, actual_deadline, refresh=bool(fresh) and actual_deadline != deadline)
+        return changed
 
     @giveaway_watcher.before_loop
     async def before_giveaway_watcher(self):
         await self.bot.wait_until_ready()
 
     async def _finish_giveaway(self, giveaway: dict):
+        if giveaway["claim_seconds"]:
+            async with self.claim_locks.setdefault(giveaway["message_id"], asyncio.Lock()):
+                await self.service_claims(giveaway, initial=True)
+            return
         # Marque d'abord terminé pour rendre le tirage idempotent.
-        await db.end_giveaway(giveaway["message_id"])
+        if not await db.end_giveaway(giveaway["message_id"]):
+            return
         guild = self.bot.get_guild(giveaway["guild_id"])
         channel = guild.get_channel(giveaway["channel_id"]) if guild else None
         if channel is None:
@@ -695,6 +863,7 @@ class CommunityTools(commands.Cog):
             embed = discord.Embed(title="🎉 GIVEAWAY TERMINÉ", description=f"## {giveaway['prize']}",
                                   color=discord.Color.gold())
             embed.add_field(name="Gagnant(s)", value=mentions, inline=False)
+            claims.add_fields(embed, giveaway["conditions_text"], 0)
             await message.edit(embed=embed, view=None)
             announcement = f"🎊 {mentions} — vous remportez **{giveaway['prize']}** !"
             await channel.send(announcement)
@@ -729,6 +898,12 @@ class CommunityTools(commands.Cog):
             giveaway = None
         if giveaway is None or giveaway["guild_id"] != interaction.guild_id:
             await interaction.response.send_message("Giveaway introuvable sur ce serveur.", ephemeral=True)
+            return
+        if giveaway["claim_seconds"]:
+            await interaction.response.defer(ephemeral=True)
+            async with self.claim_locks.setdefault(giveaway["message_id"], asyncio.Lock()):
+                changed = await self.service_claims(giveaway, manual=gagnants)
+            await interaction.followup.send("Nouveau tirage publié." if changed else "Aucune place à réattribuer ou aucun autre participant.", ephemeral=True)
             return
         entries = await db.get_giveaway_entries(giveaway["message_id"])
         valid = [uid for uid in entries if interaction.guild.get_member(uid) is not None]

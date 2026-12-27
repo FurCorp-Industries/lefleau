@@ -737,6 +737,19 @@ async def init_db():
         if not await _column_exists(db, "ticket_categories", "emoji"):
             await db.execute("ALTER TABLE ticket_categories ADD COLUMN emoji TEXT DEFAULT NULL")
 
+        await db.execute("CREATE TABLE IF NOT EXISTS giveaway_claim_config (guild_id INTEGER PRIMARY KEY, "
+                         "category TEXT NOT NULL, seconds INTEGER NOT NULL)")
+        await db.execute("CREATE TABLE IF NOT EXISTS giveaway_claims (message_id INTEGER NOT NULL, "
+                         "user_id INTEGER NOT NULL, state TEXT NOT NULL, deadline INTEGER, ticket_id INTEGER, "
+                         "PRIMARY KEY(message_id,user_id))")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_due ON giveaway_claims(state,deadline,message_id)")
+        for table in ("giveaways", "giveaway_proposals"):
+            for column, definition in (("conditions_text", "TEXT NOT NULL DEFAULT ''"),
+                                       ("claim_seconds", "INTEGER NOT NULL DEFAULT 0")):
+                if not await _column_exists(db, table, column):
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        if not await _column_exists(db, "giveaways", "claim_dirty"):
+            await db.execute("ALTER TABLE giveaways ADD COLUMN claim_dirty INTEGER NOT NULL DEFAULT 0")
         if not await _column_exists(db, "giveaway_proposals", "status_message_id"):
             await db.execute("ALTER TABLE giveaway_proposals ADD COLUMN status_message_id INTEGER DEFAULT NULL")
         # Paramètres de publication automatique des propositions (migration sans perte).
@@ -2152,12 +2165,12 @@ async def create_giveaway(data: dict):
         await db.execute(
             "INSERT INTO giveaways (message_id, guild_id, channel_id, prize, winner_count, ends_at, "
             "required_role_id, bypass_role_id, min_account_age_seconds, min_membership_seconds, host_id, "
-            "prize_item_id, prize_points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "prize_item_id, prize_points, conditions_text, claim_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (data["message_id"], data["guild_id"], data["channel_id"], data["prize"],
              data["winner_count"], data["ends_at"], data.get("required_role_id"),
              data.get("bypass_role_id"), data["min_account_age_seconds"],
              data["min_membership_seconds"], data["host_id"], data.get("prize_item_id"),
-             data.get("prize_points", 0)),
+             data.get("prize_points", 0), data.get("conditions_text", ""), data.get("claim_seconds", 0)),
         )
         await db.commit()
 
@@ -2181,8 +2194,9 @@ async def get_active_giveaways() -> list[dict]:
 async def enter_giveaway(message_id: int, user_id: int) -> bool:
     async with aiosqlite.connect(config.DATABASE_PATH) as db:
         cursor = await db.execute(
-            "INSERT OR IGNORE INTO giveaway_entries (message_id, user_id, entered_at) VALUES (?, ?, ?)",
-            (message_id, user_id, _now_iso()),
+            "INSERT OR IGNORE INTO giveaway_entries (message_id, user_id, entered_at) "
+            "SELECT message_id, ?, ? FROM giveaways WHERE message_id=? AND ended=0",
+            (user_id, _now_iso(), message_id),
         )
         await db.commit()
         return cursor.rowcount > 0
@@ -2198,8 +2212,9 @@ async def get_giveaway_entries(message_id: int) -> list[int]:
 
 async def end_giveaway(message_id: int):
     async with aiosqlite.connect(config.DATABASE_PATH) as db:
-        await db.execute("UPDATE giveaways SET ended = 1 WHERE message_id = ?", (message_id,))
+        cursor = await db.execute("UPDATE giveaways SET ended=1 WHERE message_id=? AND ended=0", (message_id,))
         await db.commit()
+        return cursor.rowcount == 1
 
 
 async def upsert_giveaway_prize_item(
@@ -2378,13 +2393,14 @@ async def create_giveaway_proposal(data: dict) -> int:
             "INSERT INTO giveaway_proposals "
             "(guild_id, ticket_channel_id, proposer_id, prize_item_id, prize_name, prize_points, status, created_at, "
             "duration_seconds, target_channel_id, winner_count, required_role_id, bypass_role_id, "
-            "min_account_age_seconds, min_membership_seconds) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "min_account_age_seconds, min_membership_seconds, conditions_text, claim_seconds) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (data["guild_id"], data["ticket_channel_id"], data["proposer_id"],
              data.get("prize_item_id"), data["prize_name"], data["prize_points"], _now_iso(),
-             data["duration_seconds"], data["target_channel_id"], data["winner_count"],
+             data.get("duration_seconds"), data.get("target_channel_id"), data.get("winner_count", 1),
              data.get("required_role_id"), data.get("bypass_role_id"),
-             data["min_account_age_seconds"], data["min_membership_seconds"]),
+             data.get("min_account_age_seconds", 0), data.get("min_membership_seconds", 0),
+             data.get("conditions_text", ""), data.get("claim_seconds", 0)),
         )
         await db.commit()
         return int(cursor.lastrowid)
@@ -2477,12 +2493,12 @@ async def approve_published_giveaway_proposal(proposal_id: int, guild_id: int, r
         await conn.execute(
             "INSERT INTO giveaways (message_id, guild_id, channel_id, prize, winner_count, ends_at, "
             "required_role_id, bypass_role_id, min_account_age_seconds, min_membership_seconds, "
-            "host_id, prize_item_id, prize_points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "host_id, prize_item_id, prize_points, conditions_text, claim_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (message_id, guild_id, giveaway["channel_id"], giveaway["prize"],
              giveaway["winner_count"], giveaway["ends_at"], giveaway.get("required_role_id"),
              giveaway.get("bypass_role_id"), giveaway["min_account_age_seconds"],
              giveaway["min_membership_seconds"], giveaway["host_id"],
-             giveaway.get("prize_item_id"), giveaway.get("prize_points", 0)),
+             giveaway.get("prize_item_id"), giveaway.get("prize_points", 0), giveaway.get("conditions_text", ""), giveaway.get("claim_seconds", 0)),
         )
         await conn.execute(
             "UPDATE giveaway_proposals SET status = 'approved', reviewed_by = ?, reviewed_at = ?, "
@@ -3073,6 +3089,16 @@ async def grant_message_xp(
 
     Le retour est ``None`` lorsqu'un message arrive pendant le cooldown.
     """
+    return await _credit_level_xp(guild_id, user_id, xp_award, cooldown_seconds, role_ids)
+
+
+async def add_level_xp(guild_id: int, user_id: int, amount: int) -> dict:
+    if amount <= 0:
+        raise ValueError("Le montant doit être positif.")
+    return await _credit_level_xp(guild_id, user_id, amount, None, ())
+
+
+async def _credit_level_xp(guild_id, user_id, xp_award, cooldown_seconds, role_ids):
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     async with aiosqlite.connect(config.DATABASE_PATH) as conn:
@@ -3082,7 +3108,7 @@ async def grant_message_xp(
             "SELECT xp, level, last_xp_at, xp_in_level, xp_hundredths FROM ryukai_xp WHERE guild_id=? AND user_id=?",
             (guild_id, user_id),
         )).fetchone()
-        if row and row["last_xp_at"]:
+        if cooldown_seconds is not None and row and row["last_xp_at"]:
             try:
                 previous = datetime.fromisoformat(row["last_xp_at"])
                 if (now - previous).total_seconds() < cooldown_seconds:
@@ -3108,12 +3134,12 @@ async def grant_message_xp(
         await conn.execute(
             "INSERT INTO ryukai_xp (guild_id, user_id, xp, level, imported_at, last_xp_at, xp_in_level, xp_hundredths) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET "
-            "xp=excluded.xp, level=excluded.level, last_xp_at=excluded.last_xp_at, "
+            "xp=excluded.xp, level=excluded.level, last_xp_at=COALESCE(excluded.last_xp_at, ryukai_xp.last_xp_at), "
             "xp_in_level=excluded.xp_in_level, xp_hundredths=excluded.xp_hundredths",
-            (guild_id, user_id, new_xp, new_level, now_iso, now_iso, progress, remainder),
+            (guild_id, user_id, new_xp, new_level, now_iso, now_iso if cooldown_seconds is not None else None, progress, remainder),
         )
         await conn.commit()
-        return {"xp": new_xp, "level": new_level, "leveled_up": new_level > old_level}
+        return {"added": new_xp - old_xp, "xp": new_xp, "level": new_level, "leveled_up": new_level > old_level}
 
 
 async def remove_level_xp(guild_id: int, user_id: int, amount: int) -> tuple[int, int, int]:

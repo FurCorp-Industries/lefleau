@@ -76,22 +76,25 @@ class Levels(commands.Cog):
             settings["cooldown_seconds"],
             role_ids=[role.id for role in message.author.roles],
         )
+        await self.announce_level(message.guild, message.author, settings, result)
+
+    async def announce_level(self, guild, member, settings, result):
         if not result or not result["leveled_up"]:
             return
         if not settings["announce_enabled"] or not settings["announce_channel_id"]:
             return
-        channel = message.guild.get_channel(settings["announce_channel_id"])
+        channel = guild.get_channel(settings["announce_channel_id"])
         if not isinstance(channel, discord.TextChannel):
             return
         embed = discord.Embed(
             title="RYUKAI // LEVEL ASCENSION",
             description=(
-                f"{message.author.mention} atteint le **niveau {result['level']}**.\n"
+                f"{member.mention} atteint le **niveau {result['level']}**.\n"
                 f"Archive actuelle : **{result['xp']} XP**"
             ),
             color=RYUKAI_RED,
         )
-        embed.set_thumbnail(url=message.author.display_avatar.url)
+        embed.set_thumbnail(url=member.display_avatar.url)
         embed.set_footer(text="Dragon dossier · progression certifiée")
         try:
             await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
@@ -135,6 +138,20 @@ class Levels(commands.Cog):
             f"Salon : {channel.mention if isinstance(channel, discord.TextChannel) else 'non configuré'}"
         )
         await interaction.response.send_message(embed=discord.Embed(title="RYUKAI // LEVEL SYSTEM", description=text, color=RYUKAI_RED), ephemeral=True)
+
+    @levels.command(name="ajouter-xp", description="[Admin] Donne de l’expérience à un membre du serveur.")
+    @app_commands.describe(membre="Membre concerné", montant="Nombre de points d’XP à donner")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def ajouter_xp(self, interaction: discord.Interaction, membre: discord.Member,
+                         montant: app_commands.Range[int, 1, 9007199254740991]):
+        await interaction.response.defer(ephemeral=True)
+        result = await db.add_level_xp(interaction.guild_id, membre.id, montant)
+        await interaction.edit_original_response(
+            content=f"{membre.mention} · **{result['added']} XP** ajoutés · **{result['xp']} XP** · niveau **{result['level']}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        if result["leveled_up"]:
+            await self.announce_level(interaction.guild, membre, await db.get_leveling_settings(interaction.guild_id), result)
 
     @levels.command(name="retirer-xp", description="[Admin] Retire de l’expérience à un membre du serveur.")
     @app_commands.describe(membre="Membre concerné", montant="Nombre de points d’XP à retirer")

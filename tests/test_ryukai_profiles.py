@@ -120,3 +120,11 @@ class RyukaiDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.remove_level_xp(20, 10, 400_000), (303_299, 0, 0))
         with self.assertRaises(ValueError):
             await db.remove_level_xp(20, 10, -5)
+
+    async def test_manual_xp_exact_award_without_message_cooldown(self):
+        result = await db.add_level_xp(20, 10, 212)
+        self.assertEqual((result["added"], result["level"]), (212, 2))
+        await db.set_level_role_boost(20, 1, 100)
+        self.assertIsNotNone(await db.grant_message_xp(20, 10, 10, 60, [1]))
+        self.assertEqual((await db.add_level_xp(20, 10, 5))["xp"], 237)
+        self.assertIsNone(await db.grant_message_xp(20, 10, 10, 60, [1]))

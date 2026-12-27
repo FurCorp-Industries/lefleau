@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.9",
+        "date": "27 décembre 2026",
+        "changes": [
+            "/levels ajouter-xp crédite un membre et met son niveau à jour.",
+            "Les giveaways acceptent des conditions écrites. /giveaways claim-config active le bouton de réclamation, les tickets et le nouveau tirage à expiration.",
+        ],
+    },
+    {
         "version": "3.2.8",
         "date": "27 décembre 2026",
         "changes": [

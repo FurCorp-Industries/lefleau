@@ -19,6 +19,7 @@ from discord.ext import commands
 
 import config
 import database as db
+from utils import giveaway_claims as claims
 from cogs.community_tools import GiveawayView, update_proposal_status_message
 from cogs.join_roles import MAX_JOIN_ROLES, TARGET_LABELS
 from utils.role_checks import role_assign_problem
@@ -557,6 +558,8 @@ class WebPanel(commands.Cog):
         <button class="btn">Enregistrer le registre</button></form></section>
 
         <section class="card"><h2>Créer un giveaway</h2><form method="post" action="{PREFIX}/guild/{guild.id}/giveaway"><input type="hidden" name="csrf" value="{csrf}">
+        <label>Conditions de participation</label><textarea name="conditions" maxlength="1000"></textarea>
+        <label>Délai pour réclamer le lot</label><input name="claim_delay" placeholder="Par défaut : délai du serveur">
         <label>Lot</label><input name="prize" maxlength="200" required><div class="row"><div><label>Durée</label><input name="duration" value="1d" required></div>
         <div><label>Gagnants</label><input type="number" name="winners" min="1" max="20" value="1"></div></div>
         <label>Salon</label>{self._select("channel", text_channels, None, False)}
@@ -1100,6 +1103,13 @@ class WebPanel(commands.Cog):
         prize = form.get("prize", "").strip()
         if not prize or not seconds or account_age is None or membership is None or not 1 <= winners <= 20 or not isinstance(channel, discord.TextChannel):
             raise web.HTTPBadRequest(text="Paramètres du giveaway invalides.")
+        rules = form.get("conditions", "").strip()
+        if len(rules) > 1000:
+            raise web.HTTPBadRequest(text="Les conditions sont limitées à 1 000 caractères.")
+        try:
+            claim_seconds = await claims.resolve_delay(guild.id, form.get("claim_delay", "").strip())
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         ends_at = datetime.now(timezone.utc).timestamp() + seconds
         conditions = []
         if required: conditions.append(f"Rôle requis : {required.mention}")
@@ -1110,10 +1120,12 @@ class WebPanel(commands.Cog):
         embed.add_field(name="Fin", value=f"<t:{int(ends_at)}:R>", inline=True)
         embed.add_field(name="Gagnant(s)", value=str(winners), inline=True)
         embed.add_field(name="Conditions", value="\n".join(conditions) if conditions else "Aucune", inline=False)
+        claims.add_fields(embed, rules, claim_seconds)
         organizer_name = member.display_name if member else session["name"]
         embed.set_footer(text=f"Organisé depuis le panel par {organizer_name}")
         message = await channel.send(embed=embed, view=GiveawayView())
         await db.create_giveaway({
+            "conditions_text": rules, "claim_seconds": claim_seconds,
             "message_id": message.id, "guild_id": guild.id, "channel_id": channel.id,
             "prize": prize[:200], "winner_count": winners,
             "ends_at": datetime.fromtimestamp(ends_at, timezone.utc).isoformat(),
