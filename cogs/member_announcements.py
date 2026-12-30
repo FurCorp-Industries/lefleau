@@ -21,6 +21,16 @@ DEFAULT_MESSAGES = {
 TOKENS = re.compile(r"[{](membre|serveur|total)[}]")
 
 
+def announcement_text(guild, user, event, count, template):
+    joined = event == "join"
+    values = {
+        "membre": user.mention if joined else discord.utils.escape_markdown(user.display_name),
+        "serveur": discord.utils.escape_markdown(guild.name),
+        "total": str(count) if count is not None else "—",
+    }
+    return TOKENS.sub(lambda match: values[match[1]], template or DEFAULT_MESSAGES[event])[:2000]
+
+
 class MemberAnnouncements(commands.Cog):
     accueil = app_commands.Group(name="accueil", description="Messages d’arrivée et de départ RYUKAI",
                                  guild_only=True, default_permissions=discord.Permissions(manage_guild=True))
@@ -45,6 +55,27 @@ class MemberAnnouncements(commands.Cog):
         await interaction.response.send_message(f"Les annonces « {evenement} » seront publiées dans {salon.mention}.",
                                                 ephemeral=True)
 
+    @accueil.command(name="test", description="Prévisualise en privé la carte d’arrivée ou de départ.")
+    @app_commands.describe(evenement="Carte à prévisualiser", membre="Membre à afficher (toi par défaut)")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def preview(self, interaction: discord.Interaction, evenement: Event, membre: discord.Member | None = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        user = membre or interaction.user
+        event = EVENT_KEYS[evenement]
+        count = guild.member_count
+        settings = await db.get_member_announcement(guild.id, event)
+        text = announcement_text(guild, user, event, count, settings["message"] if settings else None)
+        attachment = await self.render_card(guild, user, event, count)
+        if attachment is None:
+            await interaction.edit_original_response(content="Impossible de générer la carte pour cet aperçu.")
+            return
+        try:
+            await interaction.edit_original_response(content=text, attachments=[attachment],
+                                                     allowed_mentions=discord.AllowedMentions.none())
+        finally:
+            attachment.close()
+
     @accueil.command(name="desactiver", description="Arrête les annonces d’arrivée ou de départ sur ce serveur.")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def disable(self, interaction: discord.Interaction, evenement: Event):
@@ -61,6 +92,21 @@ class MemberAnnouncements(commands.Cog):
         if guild:
             await self.announce(guild, payload.user, "leave")
 
+    async def render_card(self, guild, user, event, count):
+        joined = event == "join"
+        async with self.render_slots:
+            try:
+                avatar = await user.display_avatar.replace(size=256, format="png").read()
+            except (discord.HTTPException, OSError, asyncio.TimeoutError):
+                avatar = None
+            try:
+                image = await asyncio.to_thread(member_event_card, avatar, user.display_name, guild.name, count, joined)
+                return discord.File(image, filename=f"ryukai-{event}.png",
+                                    description=f"{'Bienvenue' if joined else 'Au revoir'} {user.display_name} · {guild.name}")
+            except (OSError, ValueError):
+                logger.exception("Carte %s indisponible sur le serveur %s", event, guild.id)
+        return None
+
     async def announce(self, guild, user, event):
         count = guild.member_count
         settings = await db.get_member_announcement(guild.id, event)
@@ -72,27 +118,9 @@ class MemberAnnouncements(commands.Cog):
         perms = channel.permissions_for(guild.me)
         if not (perms.view_channel and perms.send_messages):
             return
-        joined = event == "join"
-        values = {
-            "membre": user.mention if joined else discord.utils.escape_markdown(user.display_name),
-            "serveur": discord.utils.escape_markdown(guild.name),
-            "total": str(count) if count is not None else "—",
-        }
-        text = TOKENS.sub(lambda match: values[match[1]], settings["message"] or DEFAULT_MESSAGES[event])[:2000]
-        mentions = discord.AllowedMentions(everyone=False, roles=False, users=[user] if joined else False)
-        attachment = None
-        if perms.attach_files:
-            async with self.render_slots:
-                try:
-                    avatar = await user.display_avatar.replace(size=256, format="png").read()
-                except (discord.HTTPException, OSError, asyncio.TimeoutError):
-                    avatar = None
-                try:
-                    image = await asyncio.to_thread(member_event_card, avatar, user.display_name, guild.name, count, joined)
-                    attachment = discord.File(image, filename=f"ryukai-{event}.png",
-                                              description=f"{'Bienvenue' if joined else 'Au revoir'} {user.display_name} · {guild.name}")
-                except (OSError, ValueError):
-                    logger.exception("Carte %s indisponible sur le serveur %s", event, guild.id)
+        text = announcement_text(guild, user, event, count, settings["message"])
+        mentions = discord.AllowedMentions(everyone=False, roles=False, users=[user] if event == "join" else False)
+        attachment = await self.render_card(guild, user, event, count) if perms.attach_files else None
         try:
             if attachment:
                 await channel.send(text, file=attachment, allowed_mentions=mentions)

@@ -78,3 +78,27 @@ class MemberAnnouncementTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.config.callback(self.cog, interaction, "arrivée", self.channel)
         self.assertIsNone(await db.get_member_announcement(42, "join"))
         self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
+
+    async def test_private_join_preview_before_configuration(self):
+        interaction = MagicMock(guild=self.guild, user=self.member, response=AsyncMock(), edit_original_response=AsyncMock())
+        await self.cog.preview.callback(self.cog, interaction, "arrivée")
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        reply = interaction.edit_original_response.await_args.kwargs
+        self.assertIn("Bienvenue <@9>", reply["content"])
+        self.assertEqual(reply["attachments"][0].filename, "ryukai-join.png")
+        self.assertEqual(reply["allowed_mentions"].to_dict(), discord.AllowedMentions.none().to_dict())
+        self.channel.send.assert_not_awaited()
+        self.assertIsNone(await db.get_member_announcement(42, "join"))
+
+    async def test_departure_preview_matches_real_card_for_selected_member(self):
+        await db.set_member_announcement(42, "leave", 11, "Bon vent {membre} · {serveur} · {total}")
+        interaction = MagicMock(guild=self.guild, response=AsyncMock(), edit_original_response=AsyncMock())
+        await self.cog.preview.callback(self.cog, interaction, "départ", self.member)
+        self.channel.send.assert_not_awaited()
+        await self.cog.announce(self.guild, self.member, "leave")
+        actual_text, actual_options = self.channel.send.await_args
+        reply = interaction.edit_original_response.await_args.kwargs
+        self.assertEqual(reply["content"], actual_text[0])
+        self.assertEqual(actual_text[0], "Bon vent Akira · RYUKAI · 128")
+        self.assertEqual(reply["attachments"][0].filename, "ryukai-leave.png")
+        self.assertEqual(reply["attachments"][0].fp.getvalue(), actual_options["file"].fp.getvalue())
