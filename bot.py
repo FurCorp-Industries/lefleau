@@ -44,6 +44,7 @@ INITIAL_EXTENSIONS = [
     "cogs.owner_panel",
     "cogs.server_tags",
     "cogs.join_roles",
+    "cogs.member_announcements",
     "cogs.custom_messages",
     "cogs.reaction_roles",
     "cogs.war_profiles",

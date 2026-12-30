@@ -52,15 +52,15 @@ def _avatar(avatar_bytes: bytes, size: int) -> Image.Image:
     return result
 
 
-def _paste_dragon(image: Image.Image):
+def _paste_dragon(image: Image.Image, position=(684, 62), size=495, opacity=0.4):
     """Pose l'emblème en filigrane, sans empêcher la lecture des données."""
     if not os.path.isfile(_DRAGON_ASSET):
         return
     dragon = Image.open(_DRAGON_ASSET).convert("RGBA")
-    dragon.thumbnail((495, 495), Image.LANCZOS)
-    alpha = dragon.getchannel("A").point(lambda value: value * 2 // 5)
+    dragon.thumbnail((size, size), Image.LANCZOS)
+    alpha = dragon.getchannel("A").point(lambda value: int(value * opacity))
     dragon.putalpha(alpha)
-    image.paste(dragon, (684, 62), dragon)
+    image.paste(dragon, position, dragon)
 
 
 def _label(draw: ImageDraw.ImageDraw, x: int, y: int, label: str, value: str, width: int):
@@ -125,5 +125,61 @@ def generate_ryukai_card_sync(avatar_bytes: bytes, display_name: str, profile: d
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", optimize=True)
+    buffer.seek(0)
+    return buffer
+
+def member_event_card(avatar_bytes: bytes | None, name: str, server: str, count: int | None, joined: bool) -> io.BytesIO:
+    """Carte de bienvenue ou d’adieu personnalisée, au format bannière Discord."""
+    width, height = WIDTH, 460
+    image = Image.new("RGB", (width, height))
+    draw = ImageDraw.Draw(image)
+    for y in range(height):
+        shade = 14 + 10 * y // height
+        draw.line((0, y, width, y), fill=(shade, shade + 2, shade + 6))
+
+    accent = (191, 55, 66) if joined else (151, 158, 171)
+    draw.polygon([(865, 0), (width, 0), (width, height), (708, height)], fill=(37, 22, 29))
+    for x in range(900, 1460, 42):
+        draw.line((x, 0, x - 158, height), fill=(53, 35, 42))
+    draw.ellipse((821, 51, 1143, 373), fill=(96, 28, 37), outline=(141, 48, 57), width=2)
+    _paste_dragon(image, (787, 17), 392, 0.88)
+    draw.rounded_rectangle((14, 14, width - 15, height - 15), radius=13, outline=(106, 49, 59), width=2)
+    draw.rectangle((50, 52, 56, 82), fill=accent)
+    draw.text((71, 48), "RYUKAI", font=_font(_BOLD_FONT_CANDIDATES, 29), fill=(240, 240, 242))
+    draw.line((52, 102, 725, 102), fill=(82, 61, 69))
+    draw.text((54, 126), "BIENVENUE" if joined else "AU REVOIR", font=_font(_BOLD_FONT_CANDIDATES, 52),
+              fill=(240, 240, 242))
+    x, y, size = 56, 219, 108
+    draw.ellipse((x - 5, y - 5, x + size + 5, y + size + 5), fill=(44, 44, 53), outline=accent, width=3)
+    portrait = None
+    if avatar_bytes:
+        try:
+            portrait = _avatar(avatar_bytes, size)
+        except (OSError, ValueError):
+            pass
+    if portrait is None:
+        draw.text((x + size // 2, y + size // 2), name[:1].upper() or "?", anchor="mm",
+                  font=_font(_BOLD_FONT_CANDIDATES, 52), fill=(227, 227, 231))
+    else:
+        image.paste(portrait, (x, y), portrait)
+
+    def fitted_line(x, y, value, room, size, bold, color):
+        value = " ".join(value.split())
+        font = _fitted_font(value, room, size, bold=bold)
+        if font.getlength(value) > room:
+            while value and font.getlength(value + "…") > room:
+                value = value[:-1]
+            value += "…"
+        draw.text((x, y), value, font=font, fill=color)
+
+    fitted_line(194, 226, name, 540, 43, True, (244, 244, 246))
+    fitted_line(196, 288, server, 540, 26, False, (187, 190, 201))
+    draw.line((52, 362, 725, 362), fill=(82, 61, 69))
+    if count is not None:
+        total = f"{count:,}".replace(",", " ")
+        draw.text((54, 389), f"{total} membre{'s' if count != 1 else ''} sur le serveur",
+                  font=_font(_FONT_CANDIDATES, 22), fill=(203, 205, 211))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
     buffer.seek(0)
     return buffer

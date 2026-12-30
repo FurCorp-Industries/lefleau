@@ -10,6 +10,13 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.13",
+        "date": "30 décembre 2026",
+        "changes": [
+            "/accueil config permet de publier des cartes RYUKAI personnalisées lors des arrivées et des départs.",
+        ],
+    },
+    {
         "version": "3.2.12",
         "date": "28 décembre 2026",
         "changes": [

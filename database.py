@@ -442,6 +442,16 @@ CREATE TABLE IF NOT EXISTS join_roles (
 );
 """
 
+CREATE_MEMBER_ANNOUNCEMENTS_TABLE = """
+CREATE TABLE IF NOT EXISTS member_announcements (
+    guild_id INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event IN ('join', 'leave')),
+    channel_id INTEGER NOT NULL,
+    message TEXT,
+    PRIMARY KEY (guild_id, event)
+);
+"""
+
 CREATE_JOIN_ROLE_SETTINGS_TABLE = """
 CREATE TABLE IF NOT EXISTS join_role_settings (
     guild_id INTEGER PRIMARY KEY,
@@ -609,6 +619,7 @@ async def init_db():
         await db.execute(CREATE_GIVEAWAY_PROPOSALS_TABLE)
         await db.execute(CREATE_JOIN_ROLES_TABLE)
         await db.execute(CREATE_JOIN_ROLE_SETTINGS_TABLE)
+        await db.execute(CREATE_MEMBER_ANNOUNCEMENTS_TABLE)
         await db.execute(CREATE_ANTIRAID_SETTINGS_TABLE)
         await db.execute(CREATE_SANCTION_RECORDS_TABLE)
         await db.execute(CREATE_SANCTION_LOG_SETTINGS_TABLE)
@@ -2778,6 +2789,25 @@ async def delete_roblox_link(discord_user_id: int) -> bool:
 
 
 # --- Rôles d'arrivée ---
+
+async def get_member_announcement(guild_id: int, event: str) -> dict | None:
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        row = await (await conn.execute("SELECT channel_id, message FROM member_announcements WHERE guild_id=? AND event=?",
+                                        (guild_id, event))).fetchone()
+        return dict(row) if row else None
+
+
+async def set_member_announcement(guild_id: int, event: str, channel_id: int | None, message: str | None = None):
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        if channel_id is None:
+            await conn.execute("DELETE FROM member_announcements WHERE guild_id=? AND event=?", (guild_id, event))
+        else:
+            await conn.execute("INSERT INTO member_announcements (guild_id,event,channel_id,message) VALUES (?,?,?,?) "
+                               "ON CONFLICT(guild_id,event) DO UPDATE SET channel_id=excluded.channel_id, message=excluded.message",
+                               (guild_id, event, channel_id, message))
+        await conn.commit()
+
 
 async def add_join_role(guild_id: int, role_id: int, target: str, created_by: int):
     """Ajoute (ou met à jour) un rôle donné automatiquement à l'arrivée."""
