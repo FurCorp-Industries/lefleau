@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.15",
+        "date": "30 décembre 2026",
+        "changes": [
+            "Panel web aux couleurs de la carte RYUKAI, avec le dragon céleste.",
+            "Arrivées et départs : choisis le salon et le texte de chaque annonce et prévisualise sa carte dans le panel.",
+        ],
+    },
+    {
         "version": "3.2.14",
         "date": "30 décembre 2026",
         "changes": [

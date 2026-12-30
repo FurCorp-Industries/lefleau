@@ -1,0 +1,73 @@
+/* Couleurs de la bannière RYUKAI : ardoise, argent et disque carmin. */
+:root {
+  --bg: #0e1016;
+  --card: #16171d;
+  --card2: #1d1e26;
+  --line: #423b44;
+  --text: #f0f0f2;
+  --muted: #bebec9;
+  --accent: #e08b94;
+  --crimson: #9c3444;
+  --silver: #b6bbc7;
+}
+body {
+  min-height: 100vh;
+  background: radial-gradient(ellipse at 85% 4%, #291a22, transparent 36rem), var(--bg);
+}
+.top { background: #101116f2; border-color: #54323c; }
+.brand { display: inline-flex; gap: .55rem; align-items: center; letter-spacing: -.03em; }
+.brand img { object-fit: contain; }
+.brand span {
+  border-left: 1px solid var(--line); padding-left: .65rem;
+  font-size: .68rem; letter-spacing: .16em; color: var(--silver);
+}
+.hero, .login .card {
+  position: relative; isolation: isolate; overflow: hidden;
+  border: 1px solid #653440; border-radius: 12px;
+  background: linear-gradient(110deg, #191a21 60%, #321d26 60%, #231820);
+}
+.hero { min-height: 164px; align-items: center; padding: clamp(20px, 3.5vw, 46px); }
+.hero::after, .login .card::after {
+  content: ""; z-index: -1; pointer-events: none; position: absolute;
+  right: 3%; top: 0; width: 30%; height: 100%;
+  background: url("dragon-crest.webp") center / contain no-repeat,
+              radial-gradient(circle closest-side, #70202e 88%, transparent 90%);
+  opacity: .73;
+}
+.hero > div:first-child { flex: 0 1 70%; }
+.hero h1, .login h1 { font-family: Georgia, serif; font-weight: 600; letter-spacing: -.035em; }
+.hero a.muted { display: inline-block; margin-bottom: .65rem; }
+.hero code, .hero p { color: #d3ced4; }
+.login .card { width: min(660px, calc(100% - 32px)); padding-right: min(32%, 215px); }
+.card, .server { border-radius: 12px; box-shadow: 0 8px 26px #0002; }
+.card h2, .server-meta h2 { letter-spacing: -.025em; }
+.card h2 { border-left: 3px solid var(--crimson); padding-left: .65rem; }
+.server p { color: var(--accent); }
+.btn { background: var(--crimson); color: #fff; border-radius: 6px; }
+.btn:hover { filter: brightness(1.16); }
+.btn.secondary { background: #34343e; }
+.btn.danger { background: #682b36; }
+.btn:focus-visible, a:focus-visible, :is(input, select, textarea):focus-visible {
+  outline: 2px solid #efa0a9; outline-offset: 3px;
+}
+label { color: #e0dce1; }
+input, select, textarea { background: #111218; border-radius: 6px; }
+input[type=checkbox] { accent-color: var(--crimson); }
+.announcement { min-width: 0; }
+.announcement.leave h2 { border-color: var(--silver); }
+.announcement select { display: block; margin-top: 6px; }
+.announcement figure {
+  margin: 20px 0 0; padding: 14px; background: #101116;
+  border: 1px solid var(--line); border-radius: 8px;
+}
+.announcement figcaption { color: var(--silver); font-size: .85rem; }
+.sample-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: .55rem 0; }
+.announcement figure img { display: block; width: 100%; height: auto; }
+@media (max-width: 780px) {
+  .hero { display: flex; padding: 19px; min-height: 136px; }
+  .hero > div:first-child { flex-basis: 80%; }
+  .hero::after, .login .card::after { right: -3%; opacity: .36; }
+  .hero-title { gap: 10px; }
+  .brand { white-space: nowrap; }
+  .hero h1 { overflow-wrap: anywhere; }
+}

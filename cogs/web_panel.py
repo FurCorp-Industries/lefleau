@@ -22,6 +22,7 @@ import database as db
 from utils import giveaway_claims as claims
 from cogs.community_tools import GiveawayView, update_proposal_status_message
 from cogs.join_roles import MAX_JOIN_ROLES, TARGET_LABELS
+from cogs.member_announcements import DEFAULT_MESSAGES, announcement_text
 from utils.role_checks import role_assign_problem
 from utils.helpers import format_duration, parse_duration
 
@@ -32,6 +33,9 @@ PREFIX = config.PANEL_PREFIX
 # texte simple dans le HTML : sans le bundle ou sans WebGL 2.0, rien ne change.
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "panel"
 STATIC_FILES = {
+    "ryukai-theme.css": "text/css",
+    "dragon-crest.webp": "image/webp",
+    "announcement-preview.js": "application/javascript",
     "refracted-titles.js": "application/javascript",
     "refracted-titles.css": "text/css",
 }
@@ -161,6 +165,10 @@ class WebPanel(commands.Cog):
         app.router.add_post(PREFIX + "/auth/logout", self.logout)
         app.router.add_get(PREFIX + "/dashboard", self.dashboard)
         app.router.add_get(PREFIX + "/guild/{guild_id}", self.guild_page)
+        accueil = PREFIX + "/guild/{guild_id}/accueil"
+        app.router.add_get(accueil, self.announcements_page)
+        app.router.add_post(accueil + "/{event:join|leave}", self.save_announcement)
+        app.router.add_get(accueil + "/{event:join|leave}/carte.png", self.announcement_card)
         app.router.add_get(PREFIX + "/guild/{guild_id}/messages", self.messages_page)
         app.router.add_post(PREFIX + "/guild/{guild_id}/messages/create", self.messages_create)
         app.router.add_post(PREFIX + "/guild/{guild_id}/messages/edit", self.messages_edit)
@@ -219,7 +227,8 @@ class WebPanel(commands.Cog):
                 f'<form method="post" action="{PREFIX}/auth/logout"><input type="hidden" name="csrf" '
                 f'value="{esc(session["csrf"])}"><button class="btn secondary" style="margin:0">Déconnexion</button></form></div>'
             )
-        nav = f'<header class="top"><a class="brand" href="/">Le Fleau <span>Panel</span></a>{user}</header>'
+        nav = (f'<header class="top"><a class="brand" href="/"><img src="{PREFIX}/static/dragon-crest.webp" '
+               f'width="40" height="40" alt="">Le Fléau <span>RYUKAI</span></a>{user}</header>')
         container = f'<main class="{"login" if login_page else "wrap"}">{body}</main>'
         assets = ""
         if titles and asset_version("refracted-titles.js"):
@@ -230,7 +239,9 @@ class WebPanel(commands.Cog):
         return web.Response(
             text=f'<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" '
                  f'content="width=device-width,initial-scale=1"><title>{esc(title)} · Le Fleau Panel</title>'
-                 f'<style>{CSS}</style>{assets}</head><body>{nav}{container}</body></html>',
+                 f'<style>{CSS}</style>{assets}<link rel="stylesheet" '
+                 f'href="{PREFIX}/static/ryukai-theme.css?v={asset_version("ryukai-theme.css")}">'
+                 f'</head><body>{nav}{container}</body></html>',
             content_type="text/html",
         )
 
@@ -366,9 +377,8 @@ class WebPanel(commands.Cog):
     async def home(self, request):
         if self._session(request):
             raise web.HTTPFound(f"{PREFIX}/dashboard")
-        body = ('<section class="card"><span class="pill">Bot principal · Administration sécurisée</span>'
-                '<h1>Administre Le Fleau.</h1><p>Configure l’économie, les tickets, les logs, l’anti-raid, '
-                'les sanctions, les giveaways et la boutique personnalisée depuis une seule interface.</p>'
+        body = ('<section class="card"><h1>Panel Le Fléau</h1>'
+                '<p>Connecte-toi pour gérer les réglages de ton serveur Discord.</p>'
                 f'<a class="btn" href="{PREFIX}/auth/login">Continuer avec Discord</a></section>')
         return self._page("Connexion", body, login_page=True)
 
@@ -513,7 +523,11 @@ class WebPanel(commands.Cog):
             for item in custom_items
         ) or '<p class="hint">Aucun objet personnalisé configuré.</p>'
 
-        body = f'''{flash}<div class="hero"><div><a class="muted" href="{PREFIX}/dashboard">← Serveurs</a><div class="hero-title">{guild_icon(guild, 256)}<h1>{server_title(guild.name)}</h1></div><p>Configuration appliquée immédiatement au bot.</p></div></div>
+        accueil_link = ""
+        if is_admin or member.guild_permissions.manage_guild:
+            accueil_link = (f'<a class="btn" href="{PREFIX}/guild/{guild.id}/accueil">'
+                           'Arrivées et départs →</a>')
+        body = f'''{flash}<div class="hero"><div><a class="muted" href="{PREFIX}/dashboard">← Serveurs</a><div class="hero-title">{guild_icon(guild, 256)}<h1>{server_title(guild.name)}</h1></div><p>Configuration appliquée immédiatement au bot.</p>{accueil_link}</div></div>
         <div class="sections">
         {access_card}
         {economy_card}
@@ -580,6 +594,90 @@ class WebPanel(commands.Cog):
         <a class="btn" href="{PREFIX}/guild/{guild.id}/join-roles">Gérer les rôles d'arrivée →</a></section>
         </div>'''
         return self._page(guild.name, body, session, titles=True)
+
+    async def _announcement_access(self, request):
+        session, guild, member, admin = await self._access(request)
+        if not (admin or member.guild_permissions.manage_guild):
+            raise web.HTTPForbidden(text="La permission Gérer le serveur est requise.")
+        return session, guild, member
+
+    @staticmethod
+    def _announcement_channels(guild):
+        if guild.me is None:
+            return {}
+        channels = {}
+        for channel in guild.text_channels:
+            perms = channel.permissions_for(guild.me)
+            if perms.view_channel and perms.send_messages and perms.attach_files:
+                channels[channel.id] = "#" + channel.name
+        return channels
+
+    async def announcements_page(self, request):
+        session, guild, member = await self._announcement_access(request)
+        base = f"{PREFIX}/guild/{guild.id}/accueil"
+        channels = self._announcement_channels(guild)
+        user = member or guild.me
+        sections = []
+        for event, title in (("join", "Arrivée"), ("leave", "Départ")):
+            settings = await db.get_member_announcement(guild.id, event) or {}
+            channel_id = settings.get("channel_id")
+            options = {"": "Désactivé", **channels}
+            if channel_id and channel_id not in channels:
+                options[channel_id] = "Salon configuré indisponible"
+            template = settings.get("message") or ""
+            text = announcement_text(guild, user, event, guild.member_count, template)
+            if event == "join":
+                text = text.replace(user.mention, "@" + user.display_name)
+            sections.append(f'''<section class="card announcement {event}">
+                <h2>{title}</h2><form method="post" action="{base}/{event}" data-announcement
+                data-membre="{esc(("@" if event == "join" else "") + user.display_name)}"
+                data-serveur="{esc(guild.name)}" data-total="{esc(guild.member_count if guild.member_count is not None else "—")}">
+                <input type="hidden" name="csrf" value="{esc(session["csrf"])}">
+                <label>Salon de publication{self._select("channel", options.items(), channel_id or "", False)}</label>
+                <label for="{event}-message">Texte du message</label>
+                <textarea id="{event}-message" name="message" maxlength="1000"
+                placeholder="{esc(DEFAULT_MESSAGES[event])}">{esc(template)}</textarea>
+                <figure><figcaption>Aperçu · {esc(user.display_name)}</figcaption>
+                <p class="sample-text">{esc(text)}</p>
+                <img src="{base}/{event}/carte.png" width="1200" height="460" alt="Carte RYUKAI · {title}"></figure>
+                <button class="btn">Enregistrer · {title}</button></form></section>''')
+        flash = '<div class="flash" role="status">Annonce enregistrée.</div>' if request.query.get("saved") else ""
+        body = f'''<div class="hero"><div><a class="muted" href="{PREFIX}/guild/{guild.id}">← {esc(guild.name)}</a>
+            <h1>Arrivées et départs</h1><p>Choisis un salon pour activer chaque annonce.
+            Personnalise le texte avec <code>{{membre}}</code>, <code>{{serveur}}</code> et <code>{{total}}</code>.</p>
+            </div></div>{flash}<div class="sections">{"".join(sections)}</div>
+            <script defer src="{PREFIX}/static/announcement-preview.js?v={asset_version("announcement-preview.js")}"></script>'''
+        return self._page("Arrivées et départs", body, session)
+
+    async def save_announcement(self, request):
+        session, guild, _ = await self._announcement_access(request)
+        form = await request.post()
+        self._csrf(request, session, form)
+        message = str(form.get("message", "")).strip()
+        if len(message) > 1000:
+            raise web.HTTPBadRequest(text="Le message est limité à 1 000 caractères.")
+        raw = form.get("channel")
+        channel_id = None
+        if raw != "":
+            channels = self._announcement_channels(guild)
+            if raw not in {str(key) for key in channels}:
+                raise web.HTTPBadRequest(text="Choisis un salon où le bot peut publier des images.")
+            channel_id = int(raw)
+        await db.set_member_announcement(guild.id, request.match_info["event"], channel_id, message or None)
+        raise web.HTTPSeeOther(f"{PREFIX}/guild/{guild.id}/accueil?saved=1")
+
+    async def announcement_card(self, request):
+        _, guild, member = await self._announcement_access(request)
+        cog = self.bot.get_cog("MemberAnnouncements")
+        if cog is None:
+            raise web.HTTPServiceUnavailable(text="Le module d’accueil est indisponible.")
+        image = await cog.render_card(guild, member or guild.me, request.match_info["event"], guild.member_count)
+        if image is None:
+            raise web.HTTPServiceUnavailable(text="La carte est momentanément indisponible.")
+        try:
+            return web.Response(body=image.fp.read(), content_type="image/png")
+        finally:
+            image.close()
 
     async def save_economy(self, request):
         session, guild, _, _ = await self._access(request, require_admin=True)
