@@ -1,6 +1,7 @@
 """Système de niveaux autonome, distinct des commandes de war RYUKAI."""
 
 import asyncio
+import logging
 import re
 from urllib.parse import urlparse
 
@@ -14,9 +15,11 @@ from utils.draftbot_import import (
     DraftBotImportError, ImportPreview, parse_draftbot_levels_page, parse_mapping, parse_xp_import,
 )
 from utils.ryukai_card import generate_ryukai_card_sync
+from utils.role_checks import role_assign_problem
 
 
 RYUKAI_RED = 0x9D2330
+logger = logging.getLogger("onepiece-bot.levels")
 
 
 class ImportXPView(discord.ui.View):
@@ -76,7 +79,72 @@ class Levels(commands.Cog):
             settings["cooldown_seconds"],
             role_ids=[role.id for role in message.author.roles],
         )
-        await self.announce_level(message.guild, message.author, settings, result)
+        if result:
+            await self.grant_rewards(message.author)
+            await self.announce_level(message.guild, message.author, settings, result)
+
+    async def grant_rewards(self, member: discord.Member) -> tuple[int, int]:
+        if member.bot:
+            return 0, 0
+        owned = {role.id for role in member.roles}
+        granted = failed = 0
+        for level, role_id in await db.get_level_rewards(member.guild.id, member.id):
+            if role_id in owned:
+                continue
+            role = member.guild.get_role(role_id)
+            if role is None or role_assign_problem(member.guild, role):
+                failed += 1
+                continue
+            try:
+                await member.add_roles(role, reason=f"RYUKAI · Récompense de niveau {level}")
+                granted += 1
+            except discord.HTTPException:
+                failed += 1
+                logger.warning("Récompense de niveau %s non attribuée au membre %s (rôle %s, serveur %s)",
+                               level, member.id, role_id, member.guild.id, exc_info=True)
+        return granted, failed
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role: discord.Role):
+        await db.set_level_reward(role.guild.id, role.id, 0)
+
+    @levels.command(name="role-palier", description="Configure le niveau requis pour obtenir un rôle de récompense.")
+    @app_commands.describe(role="Rôle à attribuer", niveau="Niveau à atteindre, ou 0 pour supprimer la récompense")
+    @app_commands.checks.has_permissions(manage_guild=True, manage_roles=True)
+    async def role_palier(self, interaction: discord.Interaction, role: discord.Role,
+                          niveau: app_commands.Range[int, 0, 9007199254740991]):
+        member = interaction.user
+        if not member.guild_permissions.manage_roles:
+            raise app_commands.MissingPermissions(["manage_roles"])
+        if niveau:
+            problem = role_assign_problem(interaction.guild, role, member, privileged=member.id == interaction.guild.owner_id)
+            if problem:
+                await interaction.response.send_message(problem, ephemeral=True)
+                return
+        await db.set_level_reward(interaction.guild_id, role.id, niveau)
+        text = (f"{role.mention} sera attribué à partir du **niveau {niveau}**. Les membres déjà éligibles "
+                "peuvent utiliser `/levels recuperer`." if niveau else f"Récompense supprimée pour {role.mention}.")
+        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @levels.command(name="recompenses", description="Affiche les rôles à gagner par niveau sur ce serveur.")
+    async def recompenses(self, interaction: discord.Interaction, page: app_commands.Range[int, 1, 1000] = 1):
+        rewards = await db.get_level_rewards(interaction.guild_id)
+        last_page = max(1, (len(rewards) + 19) // 20)
+        page = min(page, last_page)
+        lines = [f"Niveau **{level}** · <@&{role_id}>" for level, role_id in rewards[(page - 1) * 20:page * 20]]
+        embed = discord.Embed(title="RYUKAI · Récompenses de niveau", color=RYUKAI_RED,
+                              description="\n".join(lines) or "Aucune récompense configurée.")
+        embed.set_footer(text=f"Page {page}/{last_page}")
+        await interaction.response.send_message(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @levels.command(name="recuperer", description="Récupère les rôles débloqués par ton niveau actuel.")
+    async def recuperer(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        granted, failed = await self.grant_rewards(interaction.user)
+        text = f"Rôles reçus : **{granted}**." if granted else "Aucun nouveau rôle à récupérer."
+        if failed:
+            text += f" Attribution impossible pour {failed} récompense(s). Demande au staff de vérifier les rôles du bot."
+        await interaction.edit_original_response(content=text)
 
     async def announce_level(self, guild, member, settings, result):
         if not result or not result["leveled_up"]:
@@ -146,6 +214,7 @@ class Levels(commands.Cog):
                          montant: app_commands.Range[int, 1, 9007199254740991]):
         await interaction.response.defer(ephemeral=True)
         result = await db.add_level_xp(interaction.guild_id, membre.id, montant)
+        await self.grant_rewards(membre)
         await interaction.edit_original_response(
             content=f"{membre.mention} · **{result['added']} XP** ajoutés · **{result['xp']} XP** · niveau **{result['level']}**.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -284,7 +353,11 @@ class Levels(commands.Cog):
         await interaction.followup.send(embed=embed, view=ImportXPView(interaction.user.id, interaction.guild_id, preview), ephemeral=True)
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
-        message = "Permission **Gérer le serveur** requise." if isinstance(error, app_commands.MissingPermissions) else "Impossible de gérer les niveaux."
+        if isinstance(error, app_commands.MissingPermissions):
+            message = ("Les permissions **Gérer le serveur** et **Gérer les rôles** sont requises."
+                       if interaction.command == self.role_palier else "Permission **Gérer le serveur** requise.")
+        else:
+            message = "Impossible de gérer les niveaux."
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:

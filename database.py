@@ -534,6 +534,16 @@ CREATE TABLE IF NOT EXISTS ryukai_xp (
 );
 """
 
+CREATE_LEVEL_ROLE_REWARDS = """
+CREATE TABLE IF NOT EXISTS level_role_rewards (
+    guild_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    level INTEGER NOT NULL CHECK(level > 0),
+    PRIMARY KEY (guild_id, role_id)
+);
+
+"""
+
 CREATE_LEVEL_ROLE_BOOSTS = """
 CREATE TABLE IF NOT EXISTS level_role_boosts (
     guild_id INTEGER NOT NULL,
@@ -635,6 +645,7 @@ async def init_db():
         await db.execute(CREATE_RYUKAI_XP_TABLE)
         await db.execute(CREATE_LEVELING_SETTINGS_TABLE)
         await db.execute(CREATE_LEVEL_ROLE_BOOSTS)
+        await db.execute(CREATE_LEVEL_ROLE_REWARDS)
         await db.execute(CREATE_RYUKAI_WAR_RESULTS_TABLE)
         await db.execute(CREATE_RYUKAI_WAR_PARTICIPANTS_TABLE)
         await db.execute(CREATE_RYUKAI_ACCESS_ROLES_TABLE)
@@ -3126,6 +3137,28 @@ async def set_leveling_settings(
         )
         await conn.commit()
     return await get_leveling_settings(guild_id)
+
+
+async def set_level_reward(guild_id: int, role_id: int, level: int):
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        if level == 0:
+            await conn.execute("DELETE FROM level_role_rewards WHERE guild_id=? AND role_id=?", (guild_id, role_id))
+        else:
+            await conn.execute(
+                "INSERT INTO level_role_rewards (guild_id, role_id, level) VALUES (?, ?, ?) "
+                "ON CONFLICT(guild_id, role_id) DO UPDATE SET level=excluded.level", (guild_id, role_id, level))
+        await conn.commit()
+
+
+async def get_level_rewards(guild_id: int, user_id: int | None = None) -> list[tuple[int, int]]:
+    query = "SELECT r.level, r.role_id FROM level_role_rewards r "
+    params = [guild_id]
+    query += "WHERE r.guild_id=? "
+    if user_id is not None:
+        query += "AND r.level <= (SELECT level FROM ryukai_xp WHERE guild_id=r.guild_id AND user_id=?) "
+        params.append(user_id)
+    async with aiosqlite.connect(config.DATABASE_PATH) as conn:
+        return await (await conn.execute(query + "ORDER BY r.level, r.role_id", params)).fetchall()
 
 
 async def set_level_role_boost(guild_id: int, role_id: int, percent: int):

@@ -10,6 +10,14 @@ Affiché en jeu via la commande /changelog.
 
 CHANGELOG = [
     {
+        "version": "3.2.16",
+        "date": "31 décembre 2026",
+        "changes": [
+            "Récompenses de niveau : associe un rôle à un palier avec /levels role-palier.",
+            "/levels recompenses affiche les paliers et /levels recuperer attribue les rôles déjà débloqués.",
+        ],
+    },
+    {
         "version": "3.2.15",
         "date": "30 décembre 2026",
         "changes": [
